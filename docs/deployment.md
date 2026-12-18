@@ -10,8 +10,9 @@
 | --- | --- |
 | `hurttttr/caseradar:v0.1.0` | 固定正式版，推荐长期部署 |
 | `hurttttr/caseradar:latest` | 跟随 GitHub 最新正式版，需主动拉取并重建容器 |
-| 完整 Git 提交 SHA | 按源码版本定位镜像 |
 | 如 `v0.2.0-rc.1` | 候选版，只建议在独立目录和测试数据库中试用 |
+
+镜像的 `org.opencontainers.image.revision` 标签记录完整 Git 提交编号。需要精确固定镜像时可使用 Docker Hub 提供的 `hurttttr/caseradar@sha256:…` 摘要。
 
 ## 离线安装
 

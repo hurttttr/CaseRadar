@@ -22,6 +22,6 @@ gh release create v0.1.1 --target "$(git rev-parse HEAD)" --title "CaseRadar v0.
 ## 3. 验收
 
 1. 在 [Actions](https://github.com/hurttttr/CaseRadar/actions/workflows/docker.yml) 检查版本校验、Rust 测试、镜像编译及容器健康检查。Release 页面会先出现，附件需等待构建完成。
-2. 核对 Docker Hub 版本和提交 SHA 的摘要。仅当该版本为 GitHub 最新正式版时更新 `latest`。预发布及旧版重跑不会主动推进 `latest`。
+2. 核对 Docker Hub 版本标签和构建日志中的镜像摘要。仅当该版本为 GitHub 最新正式版时更新 `latest`，此时两个标签的摘要应一致。提交编号只写入镜像元数据。更新安装说明时请同步维护 [Docker Hub 简介](dockerhub.md)和仓库 Overview。
 3. 下载同一版本的三个附件，运行 `sha256sum -c SHA256SUMS`。按[离线部署说明](deployment.md#离线安装)检查启动。
 4. 临时网络或凭据问题修复后，使用原运行的 **Re-run jobs** 重试。重跑会重新生成同名镜像与附件。源码错误请用新版本修复，保留原发布记录并注明问题。

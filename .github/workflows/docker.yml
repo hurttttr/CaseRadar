@@ -33,7 +33,7 @@ jobs:
             --label "org.opencontainers.image.version=$TAG" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            -t "$IMAGE:$TAG" -t "$IMAGE:$GITHUB_SHA" .
+            -t "$IMAGE:$TAG" .
 
       - name: Check container health
         run: |
@@ -58,10 +58,8 @@ jobs:
           TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: printf '%s' "$TOKEN" | docker login --username hurttttr --password-stdin
 
-      - name: Publish version and revision
-        run: |
-          docker push "$IMAGE:$TAG"
-          docker push "$IMAGE:$GITHUB_SHA"
+      - name: Publish version
+        run: docker push "$IMAGE:$TAG"
 
       - name: Attach offline files to release
         env:
