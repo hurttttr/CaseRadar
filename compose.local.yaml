@@ -1,0 +1,13 @@
+services:
+  monitor:
+    environment:
+      STEAMDT_KEY_FILE: /run/secrets/steamdt_key
+    volumes:
+      - monitor-local:/data
+      - steamdt:/run/secrets:ro
+volumes:
+  monitor-local: {}
+  steamdt:
+    external: true
+    name: caseradar-steamdt
+

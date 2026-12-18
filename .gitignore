@@ -1,0 +1,9 @@
+/target/
+/.dev/
+/data/
+/secrets/
+.env
+*.sqlite*
+/*.tar
+.env.*
+!.env.example

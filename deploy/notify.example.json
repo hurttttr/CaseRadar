@@ -1,0 +1,46 @@
+{
+  "channels": [
+    {
+      "id": "qq_primary",
+      "kind": "qq_official",
+      "enabled": false,
+      "mode": "send_only",
+      "credentials_file": "/run/secrets/qqbot_credentials.json",
+      "targets_file": "/run/secrets/qqbot_targets.json",
+      "target_type": "users",
+      "selector": "alias",
+      "target_alias": "personal"
+    },
+    {
+      "id": "onebot_private",
+      "kind": "onebot",
+      "enabled": false,
+      "target_type": "users",
+      "credentials_file": "/run/secrets/onebot.json"
+    },
+    {
+      "id": "phone",
+      "kind": "bark",
+      "enabled": false,
+      "url_file": "/run/secrets/bark_url.txt"
+    },
+    {
+      "id": "telegram_private",
+      "kind": "telegram",
+      "enabled": false,
+      "credentials_file": "/run/secrets/telegram.json"
+    },
+    {
+      "id": "mail",
+      "kind": "smtp",
+      "enabled": false,
+      "credentials_file": "/run/secrets/smtp.json"
+    },
+    {
+      "id": "private_hook",
+      "kind": "webhook",
+      "enabled": false,
+      "credentials_file": "/run/secrets/webhook.json"
+    }
+  ]
+}

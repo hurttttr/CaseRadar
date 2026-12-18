@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1,viewport-fit=cover"
+  />
+  <title>CaseRadar · 箱子与胶囊</title>
+  <link rel="stylesheet" href="/app.css" />
+  <script src="/app.js" defer></script>
+  <body>
+    <form id="login" hidden class="card">
+      <div class="brand"><i></i>CaseRadar</div>
+      <h1>登录本地面板</h1>
+      <p>箱子与胶囊 · 人民币钱包</p>
+      <label
+        >管理员密码<input
+          type="password"
+          id="password"
+          autocomplete="current-password"
+          required
+          maxlength="256"
+      /></label>
+      <button class="primary">登录</button>
+      <small>首次使用请在容器控制台执行 admin setup</small>
+    </form>
+    <div id="app" hidden>
+      <header>
+        <div class="bar">
+          <div class="brand"><i></i>CaseRadar</div>
+          <nav>
+            <button data-view="home">总览</button
+            ><button data-view="market">行情</button
+            ><button data-view="stock">库存</button
+            ><button data-view="report">分析</button
+            ><button data-view="more">更多</button>
+          </nav>
+          <div class="actions">
+            <button id="hide">隐藏金额</button
+            ><button id="theme">系统主题</button>
+          </div>
+        </div>
+      </header>
+      <main>
+        <div class="row title">
+          <div>
+            <h1 id="heading">折扣总览</h1>
+            <small id="stamp"></small>
+          </div>
+          <div class="actions">
+            <button id="refresh">刷新</button
+            ><button class="primary" id="upload">导入 CSV</button>
+          </div>
+        </div>
+        <div id="notice" hidden role="status"></div>
+        <section id="metrics"></section>
+        <div id="grid">
+          <section class="card" id="trend">
+            <div class="row">
+              <h2 id="trendTitle">折扣趋势</h2>
+              <select id="days" aria-label="历史区间">
+                <option value="7">近 7 天</option>
+                <option selected value="30">近 30 天</option>
+                <option value="90">近 90 天</option>
+                <option value="365">近 1 年</option>
+              </select>
+            </div>
+            <select id="pick" aria-label="趋势商品"></select>
+            <div id="plot"></div>
+          </section>
+          <section class="card" id="tasks"></section>
+          <section class="card" id="market">
+            <div class="row">
+              <h2>当前机会</h2>
+              <button id="filters">筛选</button>
+              <div id="filterbar">
+                <input
+                  type="search"
+                  aria-label="搜索商品"
+                  id="search"
+                  placeholder="搜索商品"
+                /><select id="category" aria-label="品类">
+                  <option value="">全部品类</option>
+                  <option value="case">武器箱</option>
+                  <option value="capsule">胶囊</option>
+                </select>
+                <select id="platform" aria-label="平台">
+                  <option value="">全部平台</option>
+                  <option>BUFF</option>
+                  <option>UU</option></select
+                ><label class="check"
+                  ><input id="hit" type="checkbox" />只看达标</label
+                >
+              </div>
+            </div>
+            <div id="quotes"></div>
+            <div id="pages" class="row"></div>
+          </section>
+        </div>
+        <section id="stock" hidden></section>
+        <section id="report" hidden></section>
+        <section id="more" hidden class="card"></section>
+      </main>
+    </div>
+    <dialog id="drawer" aria-label="筛选机会">
+      <button id="done">完成筛选</button>
+    </dialog>
+    <dialog id="modal" aria-labelledby="caption">
+      <div class="row">
+        <h2 id="caption"></h2>
+        <button id="close" aria-label="关闭">关闭</button>
+      </div>
+      <div id="body"></div>
+      <p id="error" role="alert"></p>
+    </dialog>
+    <div id="message" hidden role="alert"></div>
+  </body>
+</html>
