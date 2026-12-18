@@ -77,6 +77,8 @@ function loggedOut() {
   data = null;
   $("modal").close();
   $("app").hidden = true;
+  $("welcome").hidden = true;
+  $("welcomeForm").replaceChildren();
   $("login").hidden = false;
   $("password").focus();
 }
@@ -88,6 +90,7 @@ async function api(path, body, method = body == null ? "GET" : "POST", signal) {
     headers: {
       "Content-Type": csv ? "text/csv" : "application/json",
       "X-CSRF-Token": data?.csrf || "",
+      ...(path === "setup" ? { "X-Radar-Setup": "1" } : {}),
     },
     body: body == null ? undefined : csv ? body : JSON.stringify(body),
   });
@@ -109,8 +112,15 @@ async function refresh() {
     data = snapshot;
     started = Date.now();
     $("notice").hidden = true;
-    $("app").hidden = false;
     $("login").hidden = true;
+    if (snapshot.onboarding) {
+      const settings = await api("preferences");
+      if (g === generation) welcome(snapshot.onboarding, settings);
+      return;
+    }
+    $("welcome").hidden = true;
+    $("welcomeForm").replaceChildren();
+    $("app").hidden = false;
     if (!item(chosen)) chosen = ranked()[0]?.i.id ?? data.items[0]?.id;
     render();
   } catch (e) {
@@ -151,6 +161,7 @@ $("login").onsubmit = async (e) => {
     await api("login", { password: $("password").value });
     $("password").value = "";
     await refresh();
+    if (!data) message("未能建立会话，请检查浏览器 Cookie 和 HTTP 访问设置");
   } catch (e) {
     message(e.message);
   }
@@ -607,6 +618,8 @@ function more() {
     "</div><p>CSV 最近导入 " +
     local(data.last) +
     '</p><div class="actions">' +
+    btn("采集设置", "preferences") +
+    btn("管理通知渠道", "manageChannels") +
     btn("查看行情源", "source") +
     btn("补录 Steam 净额", "fee") +
     btn("通知与渠道", "notifications") +
@@ -687,9 +700,14 @@ function form(title, fields, submit, save) {
     }
   };
 }
+function operationId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
 function purchase(signal = null) {
   if (!data.items.length) return message("请先导入商品");
-  const key = crypto.randomUUID();
+  const key = operationId();
   form(
     signal ? "登记买入 · 信号 #" + signal.id : "登记买入",
     select(
@@ -749,7 +767,7 @@ function sale(id, edit) {
     : s.state === "listed"
       ? ["pending", "paid", "cancelled"]
       : ["paid"];
-  const key = crypto.randomUUID();
+  const key = operationId();
   form(
     "销售记录 · #" + l.id,
     "<p>" +
@@ -1038,6 +1056,12 @@ document.addEventListener("click", async (e) => {
           b.disabled = false;
         }
         break;
+      case "preferences":
+        await sourcePreferences();
+        break;
+      case "manageChannels":
+        await manageChannels();
+        break;
       case "fee":
         fee(i?.quotes.find((q) => q.platform === "STEAM")?.bid);
         break;
@@ -1097,8 +1121,12 @@ document.addEventListener("click", async (e) => {
         );
         break;
       case "copy":
-        await navigator.clipboard.writeText(i.name);
-        message("已复制商品名");
+        try {
+          await navigator.clipboard.writeText(i.name);
+          message("已复制商品名");
+        } catch {
+          window.prompt("请手动复制商品名", i.name);
+        }
         break;
       case "buy":
         purchase();
@@ -1142,6 +1170,7 @@ document.addEventListener("click", async (e) => {
 setInterval(() => {
   if (
     data &&
+    !data.onboarding &&
     !document.hidden &&
     data.items.some((i) =>
       i.choices.some((b) => b.expires < current() && !b.stale),
@@ -1159,14 +1188,13 @@ setInterval(() => {
         ?.focus({ preventScroll: true });
   }
 }, 1000);
-refresh();
 
 function sourceLabel() {
   if (offline) return "监控状态未知";
   const s = data.source;
   if (!s.configured) return "未接入实时行情";
   if (!s.active.length) return "SteamDT · 观察已暂停";
-  if (s.paused) return "SteamDT · 授权暂停";
+  if (s.paused) return "SteamDT · 采集暂停";
   if (s.failures) return "SteamDT · 采集异常";
   return "SteamDT · " + (s.last ? "自动观察" : "等待采样");
 }
@@ -1251,11 +1279,11 @@ function showSource() {
     " · 密钥" +
     (s.configured ? "已配置" : "未配置") +
     "</p>";
-  html += btn("48 小时行情验证", "validation");
+  html += btn("采集设置", "preferences") + btn("48 小时行情验证", "validation");
   if (!s.configured) {
     show(
       "行情源",
-      html + "<p>请在部署环境配置密钥文件并重启服务。CSV 仍可使用。</p>",
+      html + "<p>请在「更多 → 采集设置」添加密钥。CSV 仍可使用。</p>",
     );
     return;
   }
@@ -1792,6 +1820,7 @@ async function notifications() {
       "</p><p>" +
       esc(s.warning) +
       "</p>" +
+      btn("管理通知渠道", "manageChannels") +
       (s.error ? '<p class="warn">' + esc(s.error) + "</p>" : "") +
       (s.channels.length
         ? s.channels
@@ -1826,7 +1855,7 @@ async function notifications() {
                 "</div></section>",
             )
             .join("")
-        : '<div class="empty">尚未配置外部渠道<br>在部署目录配置 notify.json 后刷新。密钥只从只读文件加载。</div>') +
+        : '<div class="empty">尚未配置外部渠道<br>请在「更多 → 管理通知渠道」添加。</div>') +
       '<section class="line"><h2>通知记录</h2>' +
       (s.logs
         .map((l) =>
@@ -1893,7 +1922,7 @@ function routeForm(c, policy) {
       '</p><label class="toggle"><input name="active" type="checkbox" ' +
       (c.active ? "checked " : "") +
       (c.verified && c.allowed ? "" : "disabled") +
-      '>启用日常通知</label><p>文件允许且本人确认后才可开启。群组仅允许折扣消息。保存会取消该渠道旧任务。</p><div class="actions">' +
+      '>启用日常通知</label><p>渠道可用且本人确认后才可开启。群组仅允许折扣消息。保存会取消该渠道旧任务。</p><div class="actions">' +
       events
         .map(
           ([k, title]) =>
@@ -2266,3 +2295,361 @@ function exportAnalysis() {
     ]);
   saveCsv(rows, "analysis-" + r.to + ".csv");
 }
+
+const remoteHttp =
+  location.protocol === "http:" &&
+  !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const secretNote =
+  "<small>网页录入的凭据以明文保存在数据库及备份中，保存后不回显。" +
+  (remoteHttp ? "当前 HTTP 连接未加密。" : "") +
+  "</small>";
+async function sourcePreferences() {
+  const s = await api("preferences");
+  const keyStatus = s.webKey
+    ? "已使用网页密钥"
+    : s.configured
+      ? "已使用文件密钥"
+      : "尚未配置密钥";
+  form(
+    "SteamDT 采集设置",
+    "<p>" +
+      keyStatus +
+      " · 留空保留当前密钥</p>" +
+      input(
+        "新密钥",
+        "key",
+        "",
+        "password",
+        'maxlength="512" autocomplete="new-password"',
+      ) +
+      secretNote +
+      '<label class="check"><input name="automatic" type="checkbox"' +
+      (s.automatic ? " checked" : "") +
+      ">开启自动采集</label>" +
+      input(
+        "自动采集周期（分钟）",
+        "minutes",
+        s.minutes,
+        "number",
+        'required min="1" max="1440"',
+      ) +
+      input(
+        "最小请求间隔（秒）",
+        "floor",
+        s.floor,
+        "number",
+        'required min="60" max="86400"',
+      ) +
+      "<small>实际周期取两者中的较长时间。接口限流期间仍需等待。</small>" +
+      "<h3>单件买入手续费</h3><small>留空表示未核实，该平台不参与自动折扣计算。无手续费请填 0。</small>" +
+      ["BUFF", "悠悠有品"]
+        .map((label, i) =>
+          input(
+            label + "（分）",
+            "fee" + i,
+            s.fees[i] ?? "",
+            "number",
+            'min="0" max="100000"',
+          ),
+        )
+        .join("") +
+      '<label class="check"><input name="verified" type="checkbox"' +
+      (s.fees.some((f) => f != null) ? " checked" : "") +
+      ">已核实人民币买价及所填手续费</label>" +
+      '<button type="button" id="resetSource">恢复文件和环境变量设置</button>',
+    "保存采集设置",
+    (v) =>
+      api(
+        "preferences",
+        {
+          key: v.key.trim(),
+          automatic: !!v.automatic,
+          minutes: +v.minutes,
+          floor: +v.floor,
+          fees: [v.fee0, v.fee1].map((x) => (x === "" ? null : +x)),
+          verified: !!v.verified,
+        },
+        "PUT",
+      ),
+  );
+  $("resetSource").onclick = async () => {
+    if (!confirm("清除网页密钥、采集周期和手续费设置，恢复部署配置？")) return;
+    try {
+      await api("preferences", { reset: true }, "PUT");
+      $("modal").close();
+      await refresh();
+      message("已恢复部署配置");
+    } catch (e) {
+      message(e.message);
+    }
+  };
+}
+const channelFields = {
+  bark: [["url", "完整 Bark HTTPS 地址", "password"]],
+  webhook: [["url", "Webhook HTTPS 地址", "password"]],
+  telegram: [
+    ["token", "机器人令牌", "password"],
+    ["chat_id", "会话 ID", "number"],
+  ],
+  smtp: [
+    ["host", "SMTP 主机"],
+    ["port", "TLS 端口", "number", 465],
+    ["username", "用户名"],
+    ["password", "密码或授权码", "password"],
+    ["from", "发件邮箱", "email"],
+    ["to", "收件邮箱", "email"],
+  ],
+  onebot: [
+    ["url", "服务地址（内网 IP 可用 HTTP）", "url"],
+    ["token", "访问令牌（可选）", "password"],
+    ["target", "用户或群号", "number"],
+  ],
+};
+async function manageChannels() {
+  const { channels } = await api("preferences");
+  show(
+    "管理通知渠道",
+    "<p>网页渠道可在这里替换或删除。文件渠道仍在部署目录管理。</p>" +
+      channels
+        .map((c, i) =>
+          row(
+            esc(c.id) + " · " + esc(c.kind),
+            '<div class="actions"><button data-edit="' +
+              i +
+              '">替换</button><button data-remove="' +
+              i +
+              '">删除</button></div>',
+          ),
+        )
+        .join("") +
+      '<div class="actions"><button class="primary" id="newChannel">添加渠道</button>' +
+      btn("测试与订阅", "notifications") +
+      "</div>",
+  );
+  $("newChannel").onclick = () => channelForm();
+  for (const b of $("body").querySelectorAll("[data-edit]"))
+    b.onclick = () => channelForm(channels[b.dataset.edit]);
+  for (const b of $("body").querySelectorAll("[data-remove]"))
+    b.onclick = async () => {
+      const { id } = channels[b.dataset.remove];
+      if (!confirm("删除渠道 " + id + " 并取消其等待中的通知？")) return;
+      try {
+        await api("preferences/channel", { id, remove: true }, "PUT");
+        await manageChannels();
+      } catch (e) {
+        message(e.message);
+      }
+    };
+}
+function channelForm(old) {
+  form(
+    old ? "替换通知渠道" : "添加通知渠道",
+    input(
+      "渠道编号（字母、数字、短横线或下划线）",
+      "id",
+      old?.id || "",
+      "text",
+      'required maxlength="48"' + (old ? " readonly" : ""),
+    ) +
+      select(
+        "渠道类型",
+        "kind",
+        Object.keys(channelFields)
+          .map((k) =>
+            option(
+              k,
+              {
+                bark: "Bark",
+                webhook: "Webhook",
+                telegram: "Telegram",
+                smtp: "邮件",
+                onebot: "OneBot",
+              }[k],
+            ),
+          )
+          .join(""),
+      ) +
+      '<div id="channelParams" class="form"></div>' +
+      secretNote +
+      "<small>保存后到「通知与渠道」测试并确认收件，再启用订阅。更换凭据会取消旧任务并重置验证。</small>",
+    "保存渠道",
+    (v) => {
+      const { id, kind, target_type, ...data } = v;
+      for (const [k, , type] of channelFields[kind]) {
+        if (type === "number") {
+          data[k] = Number(data[k]);
+          if (!Number.isSafeInteger(data[k])) throw Error("请输入有效整数");
+        }
+        if (data[k] === "") delete data[k];
+      }
+      return api(
+        "preferences/channel",
+        { id, kind, target_type, data, replace: !!old },
+        "PUT",
+      );
+    },
+  );
+  const kind = $("entry").elements.kind;
+  kind.value = old?.kind || "bark";
+  kind.onchange = () => {
+    $("channelParams").innerHTML =
+      channelFields[kind.value]
+        .map(([k, label, type = "text", value = ""]) =>
+          input(
+            label,
+            k,
+            value,
+            type,
+            'autocomplete="new-password" ' +
+              (kind.value === "onebot" && k === "token" ? "" : "required"),
+          ),
+        )
+        .join("") +
+      (kind.value === "onebot"
+        ? select(
+            "接收目标",
+            "target_type",
+            option("users", "个人") + option("groups", "群组"),
+          )
+        : "");
+  };
+  kind.onchange();
+}
+
+function welcome(step, settings) {
+  $("app").hidden = true;
+  $("login").hidden = true;
+  $("welcome").hidden = false;
+  $("welcomeError").textContent = "";
+  const form = $("welcomeForm");
+  const index = ["admin", "source", "channels"].indexOf(step);
+  $("welcome")
+    .querySelectorAll("li")
+    .forEach((li, i) => {
+      li.classList.toggle("completed", i < index);
+      if (i === index) li.setAttribute("aria-current", "step");
+      else li.removeAttribute("aria-current");
+    });
+  $("welcomeTitle").textContent = [
+    "创建管理员密码",
+    "设置 SteamDT 行情采集",
+    "通知渠道（可选）",
+  ][index];
+  const submit = (label) =>
+    '<button class="primary" type="submit">' + label + "</button>";
+  if (step === "admin") {
+    const attrs =
+      'required minlength="12" maxlength="256" autocomplete="new-password"';
+    form.innerHTML =
+      "<p>首次使用，请为面板设置至少 12 个字符的登录密码。</p>" +
+      (remoteHttp
+        ? '<small class="warn">当前 HTTP 连接未加密，请确认处于可信内网。</small>'
+        : "") +
+      input("管理员密码", "password", "", "password", attrs) +
+      input("再次输入密码", "confirm", "", "password", attrs) +
+      submit("创建并继续");
+  } else if (step === "source") {
+    form.innerHTML =
+      "<p>通过 SteamDT 获取最新报价。没有密钥也可以先导入 CSV，稍后在「更多 → 采集设置」中接入。</p>" +
+      input(
+        settings.configured ? "已配置密钥，留空保留原值" : "SteamDT API 密钥",
+        "key",
+        "",
+        "password",
+        'maxlength="512" autocomplete="new-password"',
+      ) +
+      secretNote +
+      '<label class="check"><input name="automatic" type="checkbox"' +
+      (settings.automatic ? " checked" : "") +
+      ">开启自动采集</label>" +
+      input(
+        "采集周期（分钟）",
+        "minutes",
+        settings.minutes,
+        "number",
+        'required min="1" max="1440"',
+      ) +
+      "<small>请按接口额度选择频率。两次请求至少间隔 " +
+      settings.floor +
+      " 秒。</small>" +
+      submit("保存并继续") +
+      (settings.configured
+        ? ""
+        : '<button type="submit" name="csv" formnovalidate>暂不接入，先用 CSV</button>');
+  } else {
+    const count = settings.channels.length;
+    form.innerHTML =
+      "<p>站内提醒已开启。你也可以通过 Bark、Telegram、邮件、Webhook 或 OneBot 接收通知。</p>" +
+      (count
+        ? "<strong>已添加 " +
+          count +
+          " 个网页渠道</strong><small>进入面板后，前往「更多 → 通知与渠道」发送测试，确认收件并开启订阅。</small>"
+        : "<small>稍后可在「更多 → 管理通知渠道」中添加。</small>") +
+      '<button type="button" id="addWelcomeChannel">' +
+      (count ? "继续添加渠道" : "添加通知渠道") +
+      "</button>" +
+      submit(count ? "完成设置，进入面板" : "跳过，进入面板");
+    $("addWelcomeChannel").onclick = () => channelForm();
+  }
+  $("welcomeTitle").focus();
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const button = e.submitter;
+    const v = Object.fromEntries(new FormData(form));
+    $("welcomeError").textContent = "";
+    const buttons = form.querySelectorAll("button");
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      if (step === "admin") {
+        if (v.password !== v.confirm) throw Error("两次密码不一致，请重新输入");
+        await api("setup", { password: v.password });
+        form.reset();
+      } else if (step === "source") {
+        const skip = button?.name === "csv";
+        if (skip && v.key.trim() && !confirm("放弃刚输入的密钥并跳过采集？"))
+          return;
+        await api(
+          "preferences",
+          {
+            onboarding: true,
+            key: skip ? "" : v.key.trim(),
+            automatic: !skip && !!v.automatic,
+            minutes: skip ? settings.minutes : +v.minutes,
+          },
+          "PUT",
+        );
+      } else await api("onboarding/finish", {});
+      await refresh();
+      if (!data) message("请使用刚设置的密码登录");
+    } catch (err) {
+      $("welcomeError").textContent = err.message;
+    } finally {
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  };
+}
+
+async function boot() {
+  try {
+    const { lan, setup } = await api("access");
+    if (remoteHttp) {
+      const warning = $("accessWarning");
+      warning.hidden = false;
+      warning.textContent = "HTTP 不加密，仅在可信内网输入密码。";
+      if (!lan) {
+        $("login").hidden = false;
+        $("password").disabled = true;
+        $("login").querySelector("button").disabled = true;
+        warning.textContent =
+          "当前未开启内网 HTTP。请改用 HTTPS，或在服务端设置 LAN_HTTP=1 后重启。";
+        return;
+      }
+    }
+    if (setup) welcome("admin");
+    else await refresh();
+  } catch (e) {
+    $("login").hidden = false;
+    message("无法读取初始化状态，请刷新重试。" + e.message);
+  }
+}
+boot();

@@ -11,6 +11,7 @@
     <form id="login" hidden class="card">
       <div class="brand"><i></i>CaseRadar</div>
       <h1>登录本地面板</h1>
+      <p id="accessWarning" hidden></p>
       <p>箱子与胶囊 · 人民币钱包</p>
       <label
         >管理员密码<input
@@ -21,8 +22,17 @@
           maxlength="256"
       /></label>
       <button class="primary">登录</button>
-      <small>首次使用请在容器控制台执行 admin setup</small>
+
     </form>
+    <main id="welcome" class="card" hidden>
+      <div class="brand"><i></i>CaseRadar</div>
+      <ol aria-label="首次设置进度">
+        <li>管理员</li><li>行情采集</li><li>通知渠道</li>
+      </ol>
+      <h1 id="welcomeTitle" tabindex="-1"></h1>
+      <form id="welcomeForm" class="form"></form>
+      <p id="welcomeError" role="alert"></p>
+    </main>
     <div id="app" hidden>
       <header>
         <div class="bar">

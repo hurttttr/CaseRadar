@@ -104,8 +104,8 @@ impl Channel {
         let id = field(v, "id")?.to_owned();
         ensure!(safe(&id) && id.len() <= 48, "渠道编号无效");
         let kind = field(v, "kind")?.to_owned();
-        let mut group = v["target_type"] == "groups";
-        let mut data = match kind.as_str() {
+        let group = v["target_type"] == "groups";
+        let data = match kind.as_str() {
             "qq_official" => {
                 ensure!(
                     v["mode"].is_null() || v["mode"] == "send_only",
@@ -131,7 +131,37 @@ impl Channel {
             "telegram" | "onebot" | "webhook" | "smtp" => read(field(v, "credentials_file")?)?,
             _ => bail!("未知渠道"),
         };
+        Self::validated(v, id, kind, group, data)
+    }
+    pub fn from_web(v: &Value) -> Result<Self> {
+        let id = field(v, "id")?;
+        ensure!(
+            safe(id) && id.len() <= 48,
+            "渠道编号请用 1 至 48 位字母、数字、下划线或短横线"
+        );
+        let kind = field(v, "kind")?;
+        ensure!(
+            matches!(kind, "bark" | "webhook" | "onebot" | "telegram" | "smtp"),
+            "不支持此渠道"
+        );
+        ensure!(v["data"].is_object(), "缺少渠道参数");
+        Self::validated(
+            v,
+            id.into(),
+            kind.into(),
+            v["target_type"] == "groups",
+            v["data"].clone(),
+        )
+    }
+    fn validated(
+        v: &Value,
+        id: String,
+        kind: String,
+        mut group: bool,
+        mut data: Value,
+    ) -> Result<Self> {
         match kind.as_str() {
+            "bark" => endpoint(field(&data, "url")?, false)?,
             "onebot" => {
                 endpoint(field(&data, "url")?, true)?;
                 ensure!(

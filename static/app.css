@@ -790,3 +790,59 @@ summary {
   border-left: 3px solid var(--blue);
   padding-left: 10px;
 }
+
+#welcome {
+  max-width: 480px;
+  margin: clamp(16px, 8vh, 92px) auto;
+  padding: clamp(18px, 5vw, 32px);
+}
+#welcome ol {
+  display: flex;
+  gap: 8px;
+  margin: 24px 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+#welcome li {
+  flex: 1;
+  counter-increment: step;
+  border-top: 3px solid var(--line);
+  padding-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+#welcome li::before {
+  content: counter(step) " · ";
+}
+#welcome li[aria-current] {
+  color: var(--blue);
+  border-color: currentColor;
+  font-weight: 700;
+}
+#welcome li.completed {
+  color: var(--good);
+  border-color: currentColor;
+}
+#welcome h1 {
+  font-size: 22px;
+  margin: 0 0 12px;
+  outline: none;
+}
+#welcome p {
+  margin: 0;
+  font-size: 14px;
+}
+#welcome label.check {
+  display: flex;
+  align-items: center;
+}
+#welcome input[type="checkbox"] {
+  min-height: 0;
+  width: 18px;
+  height: 18px;
+}
+#welcomeError:not(:empty) {
+  margin-top: 12px;
+  color: var(--warn);
+}

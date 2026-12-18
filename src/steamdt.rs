@@ -11,7 +11,10 @@ pub const ITEMS: [(&str, &str); 2] = [
 ];
 pub const URL: &str = "https://open.steamdt.com/open/cs2/v1/price/batch";
 
+#[derive(Clone)]
 pub struct Source {
+    pub automatic: bool,
+    pub fees: [Option<i64>; 2],
     client: Client,
     key: Option<header::HeaderValue>,
     pub interval: i64,
@@ -182,11 +185,23 @@ impl Source {
         };
         let floor = config("STEAMDT_MIN_SECONDS", 60).clamp(60, 86400);
         Ok(Self {
+            automatic: true,
+            fees: crate::monitor::rules(),
             key,
             client,
             floor,
             interval: (config("POLL_MINUTES", 15).clamp(1, 1440) * 60).max(floor),
         })
+    }
+    pub fn replace_key(&mut self, key: &str) -> Result<()> {
+        anyhow::ensure!(
+            !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| b.is_ascii_graphic()),
+            "密钥格式无效"
+        );
+        let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))?;
+        value.set_sensitive(true);
+        self.key = Some(value);
+        Ok(())
     }
     pub fn configured(&self) -> bool {
         self.key.is_some()
@@ -250,6 +265,8 @@ pub fn fake() -> Source {
     Source {
         client: Client::new(),
         key: Some(header::HeaderValue::from_static("test")),
+        automatic: true,
+        fees: [None, None],
         floor: 60,
         interval: 900,
     }

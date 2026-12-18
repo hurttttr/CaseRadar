@@ -41,27 +41,42 @@ fn open() -> Result<Connection> {
     db::init(&db)?;
     Ok(db)
 }
-fn setup() -> Result<()> {
-    let db = open()?;
-    ensure!(
-        !db.query_row("SELECT EXISTS(SELECT 1 FROM admin)", [], |r| r
-            .get::<_, bool>(0))?,
-        "管理员已设置"
-    );
-    let pass = rpassword::prompt_password("设置管理员密码（至少 12 个字符） ")?;
+fn needs_admin(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM admin)", [], |r| r.get(0))?)
+}
+fn hash_password(pass: &str) -> Result<String> {
     ensure!(
         pass.chars().count() >= 12 && pass.len() <= 256,
-        "密码长度无效"
+        "密码至少 12 个字符，最多 256 字节"
     );
+    Ok(Argon2::default()
+        .hash_password(pass.as_bytes(), &SaltString::generate(&mut OsRng))
+        .map_err(|_| anyhow::anyhow!("密码设置失败"))?
+        .to_string())
+}
+fn create_admin(db: &mut Connection, hash: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    ensure!(
+        tx.execute("INSERT OR IGNORE INTO admin VALUES (1,?)", [hash])? == 1,
+        "管理员已设置，请刷新后登录"
+    );
+    tx.execute(
+        "INSERT OR REPLACE INTO service_state VALUES ('onboarding','source')",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+fn setup() -> Result<()> {
+    let mut db = open()?;
+    ensure!(needs_admin(&db)?, "管理员已设置");
+    let pass = rpassword::prompt_password("设置管理员密码（至少 12 个字符） ")?;
+    let hash = hash_password(&pass)?;
     ensure!(
         pass == rpassword::prompt_password("再次输入密码 ")?,
         "密码不一致"
     );
-    let hash = Argon2::default()
-        .hash_password(pass.as_bytes(), &SaltString::generate(&mut OsRng))
-        .map_err(|_| anyhow::anyhow!("密码设置失败"))?
-        .to_string();
-    db.execute("INSERT INTO admin VALUES (1,?)", [hash])?;
+    create_admin(&mut db, &hash)?;
     println!("管理员已设置");
     Ok(())
 }
@@ -99,6 +114,7 @@ pub fn command(args: &[String]) -> Option<Result<()>> {
 }
 
 struct Store {
+    source: crate::steamdt::Source,
     db: Connection,
     batch: Option<(String, i64, Vec<import::Quote>)>,
 }
@@ -110,7 +126,7 @@ struct Auth {
 }
 #[derive(Clone)]
 struct App {
-    source: Arc<crate::steamdt::Source>,
+    lan: bool,
     poll: Arc<Semaphore>,
     tx: mpsc::Sender<Job>,
     auth: Arc<Mutex<Auth>>,
@@ -123,13 +139,19 @@ fn busy() -> Error {
 }
 impl App {
     async fn run(&self, f: impl FnOnce(&mut Store) -> Result<Value> + Send + 'static) -> Reply {
+        self.execute(f).await.map(Json)
+    }
+    async fn execute<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, Error> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .try_send(Box::new(move |s| {
                 let _ = tx.send(f(s));
             }))
             .map_err(|_| busy())?;
-        rx.await.map_err(|_| busy())?.map(Json).map_err(|e| {
+        rx.await.map_err(|_| busy())?.map_err(|e| {
             if e.is::<rusqlite::Error>() {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -148,14 +170,49 @@ impl App {
         })
     }
 }
-fn cookie(headers: &HeaderMap) -> &str {
+fn cookie_name(lan: bool) -> &'static str {
+    if lan { "radar-lan" } else { "__Host-radar" }
+}
+fn session_cookie(lan: bool, id: &str) -> String {
+    let secure = if lan { "" } else { "; Secure" };
+    let age = if id.is_empty() { 0 } else { 43200 };
+    format!(
+        "{}={id}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={age}",
+        cookie_name(lan)
+    )
+}
+fn cookie(headers: &HeaderMap, lan: bool) -> &str {
     headers
         .get(header::COOKIE)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .split(';')
-        .find_map(|p| p.trim().strip_prefix("__Host-radar="))
+        .find_map(|p| {
+            p.trim()
+                .split_once('=')
+                .filter(|(k, _)| *k == cookie_name(lan))
+                .map(|(_, v)| v)
+        })
         .unwrap_or("")
+}
+async fn local_only(
+    State(app): State<App>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if app.lan {
+        let ip = addr.ip().to_canonical();
+        let local = ip.is_loopback()
+            || match ip {
+                std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+                std::net::IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+            };
+        if !local {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    next.run(req).await
 }
 async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     {
@@ -163,7 +220,7 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
         let Some((_, csrf, _)) = a
             .sessions
             .iter()
-            .find(|(id, _, until)| id == cookie(req.headers()) && *until > now())
+            .find(|(id, _, until)| id == cookie(req.headers(), app.lan) && *until > now())
         else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
@@ -224,6 +281,9 @@ async fn login(
     if !ok {
         return Err(denied());
     }
+    Ok(start_session(&app))
+}
+fn start_session(app: &App) -> Response {
     let id = token();
     let mut a = app.auth.lock().unwrap();
     a.attempts.clear();
@@ -232,14 +292,36 @@ async fn login(
         a.sessions.remove(0);
     }
     a.sessions.push((id.clone(), token(), now() + 43200));
-    Ok((
-        [(
-            header::SET_COOKIE,
-            format!("__Host-radar={id}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=43200"),
-        )],
+    (
+        [(header::SET_COOKIE, session_cookie(app.lan, &id))],
         Json(json!(true)),
     )
-        .into_response())
+        .into_response()
+}
+async fn initialize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> std::result::Result<Response, Error> {
+    // Require a same-origin script request even before a session exists.
+    if headers.get("x-radar-setup").is_none_or(|h| h != "1") {
+        return Err((StatusCode::FORBIDDEN, "请从首次设置页面提交".into()));
+    }
+    let permit = app.login.clone().try_acquire_owned().map_err(|_| busy())?;
+    if !app.execute(|s| needs_admin(&s.db)).await? {
+        return Err((StatusCode::CONFLICT, "管理员已设置，请刷新后登录".into()));
+    }
+    let pass = v["password"].as_str().unwrap_or("").to_owned();
+    let hash = tokio::task::spawn_blocking(move || hash_password(&pass))
+        .await
+        .map_err(|_| busy())?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    app.execute(move |s| {
+        let _permit = permit;
+        create_admin(&mut s.db, &hash)
+    })
+    .await?;
+    Ok(start_session(&app))
 }
 async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Reply {
     let csrf = app
@@ -248,14 +330,14 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Reply {
         .unwrap()
         .sessions
         .iter()
-        .find(|(id, _, _)| id == cookie(&headers))
+        .find(|(id, _, _)| id == cookie(&headers, app.lan))
         .map(|(_, c, _)| c.clone());
-    let src = app.source.clone();
     app.run(move |s| {
         let mut value = panel::dashboard(&s.db, now())?;
         value["revision"] = json!(s.db.total_changes());
         value["csrf"] = json!(csrf);
-        value["source"] = crate::monitor::status(&s.db, &src, now())?;
+        value["onboarding"] = json!(crate::preferences::onboarding(&s.db)?);
+        value["source"] = crate::monitor::status(&s.db, &s.source, now())?;
         Ok(value)
     })
     .await
@@ -304,30 +386,43 @@ async fn update(State(a): State<App>, Path(id): Path<i64>, Json(v): Json<Value>)
         .await
 }
 
+async fn save_preferences(State(app): State<App>, Json(v): Json<Value>) -> Reply {
+    let permit = app.poll.clone().try_acquire_owned().map_err(|_| busy())?;
+    app.run(move |s| {
+        let _permit = permit;
+        s.source = crate::preferences::save(&mut s.db, &s.source, v, now())?;
+        Ok(json!(true))
+    })
+    .await
+}
 async fn serve() -> Result<()> {
     let db = open()?;
-    let source = Arc::new(crate::steamdt::Source::new()?);
+    let source = crate::preferences::source(&db)?;
     db.execute("DELETE FROM live_items", [])?;
     if source.configured() {
         crate::monitor::setup(&db)?;
         crate::review::initialize(&db, now(), source.interval)?;
     }
-    crate::notify::sync(&db, &crate::channels::Config::load(), true)?;
+    crate::notify::sync(&db, &crate::preferences::channels(&db)?, true)?;
     let (tx, mut rx) = mpsc::channel::<Job>(32);
     let worker = std::thread::spawn(move || {
-        let mut store = Store { db, batch: None };
+        let mut store = Store {
+            db,
+            source,
+            batch: None,
+        };
         while let Some(job) = rx.blocking_recv() {
             job(&mut store)
         }
     });
     let app = App {
-        source,
+        lan: env::var("LAN_HTTP").as_deref() == Ok("1"),
         poll: Arc::new(Semaphore::new(1)),
         tx,
         auth: Default::default(),
         login: Arc::new(Semaphore::new(1)),
     };
-    let scheduler = app.source.configured().then(|| {
+    let scheduler = {
         let state = app.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_secs(10));
@@ -339,7 +434,7 @@ async fn serve() -> Result<()> {
                 }
             }
         })
-    });
+    };
     let transport = crate::channels::Transport::new()?;
     let delivery_task = tokio::spawn(deliveries(app.clone(), transport));
     let maintain_task = tokio::spawn(maintenance(app.clone()));
@@ -388,18 +483,43 @@ async fn serve() -> Result<()> {
         .route("/watchlist", put(settings))
         .route("/settings", put(settings))
         .route(
+            "/onboarding/finish",
+            post(|State(app): State<App>| async move {
+                app.run(|s| {
+                    s.db.execute(
+                        "DELETE FROM service_state WHERE key='onboarding' AND value='channels'",
+                        [],
+                    )?;
+                    Ok(json!(true))
+                })
+                .await
+            }),
+        )
+        .route(
+            "/preferences",
+            get(|State(app): State<App>| async move {
+                app.run(|s| crate::preferences::summary(&s.db, &s.source))
+                    .await
+            })
+            .put(save_preferences),
+        )
+        .route(
+            "/preferences/channel",
+            put(|State(app): State<App>, Json(v): Json<Value>| async move {
+                app.run(move |s| crate::preferences::channel(&mut s.db, v))
+                    .await
+            }),
+        )
+        .route(
             "/logout",
             post(|State(app): State<App>, h: HeaderMap| async move {
                 app.auth
                     .lock()
                     .unwrap()
                     .sessions
-                    .retain(|(id, _, _)| id != cookie(&h));
+                    .retain(|(id, _, _)| id != cookie(&h, app.lan));
                 (
-                    [(
-                        header::SET_COOKIE,
-                        "__Host-radar=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-                    )],
+                    [(header::SET_COOKIE, session_cookie(app.lan, ""))],
                     Json(json!(true)),
                 )
             }),
@@ -408,6 +528,15 @@ async fn serve() -> Result<()> {
     let router = Router::new()
         .nest("/api", api)
         .route("/api/login", post(login))
+        .route("/api/setup", post(initialize))
+        .route(
+            "/api/access",
+            get(|State(app): State<App>| async move {
+                let lan = app.lan;
+                app.run(move |s| Ok(json!({"lan":lan,"setup":needs_admin(&s.db)?})))
+                    .await
+            }),
+        )
         .route(
             "/healthz",
             get(|State(a): State<App>| async move {
@@ -462,26 +591,27 @@ async fn serve() -> Result<()> {
             );
             r
         }))
+        .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .with_state(app);
     let addr = env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .unwrap();
-                tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    if let Some(task) = scheduler {
-        task.abort();
-        let _ = task.await;
-    }
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    scheduler.abort();
+    let _ = scheduler.await;
     delivery_task.abort();
     maintain_task.abort();
     let _ = delivery_task.await;
@@ -550,11 +680,16 @@ async fn opportunities(State(app): State<App>, Query(f): Query<Filters>) -> Repl
 
 async fn collect(app: App, manual: bool) -> Reply {
     let _permit = app.poll.clone().try_acquire_owned().map_err(|_| busy())?;
-    let src = app.source.clone();
-    let reservation = app
-        .run(move |s| crate::monitor::reserve(&mut s.db, now(), manual, &src))
-        .await?
-        .0;
+    let (reservation, src) = app
+        .execute(move |s| {
+            let r = if !manual && (!s.source.configured() || !s.source.automatic) {
+                Value::Null
+            } else {
+                crate::monitor::reserve(&mut s.db, now(), manual, &s.source)?
+            };
+            Ok((r, s.source.clone()))
+        })
+        .await?;
     if reservation.is_null() {
         return Ok(Json(Value::Null));
     }
@@ -562,7 +697,6 @@ async fn collect(app: App, manual: bool) -> Reply {
     let names: Vec<String> =
         serde_json::from_value(reservation["names"].clone()).map_err(|_| busy())?;
     let start = std::time::Instant::now();
-    let src = app.source.clone();
     let result = src.fetch(&names).await;
     let elapsed = start.elapsed().as_millis() as i64;
     // Once a request has been made, wait for queue capacity to persist its outcome.
@@ -586,8 +720,7 @@ async fn manual_poll(State(app): State<App>) -> Reply {
     tokio::spawn(collect(app, true)).await.map_err(|_| busy())?
 }
 async fn sources(State(app): State<App>) -> Reply {
-    let src = app.source.clone();
-    app.run(move |s| crate::monitor::status(&s.db, &src, now()))
+    app.run(move |s| crate::monitor::status(&s.db, &s.source, now()))
         .await
 }
 
@@ -624,7 +757,7 @@ async fn correction(State(app): State<App>, Path(id): Path<i64>, Json(v): Json<V
 }
 async fn notify_status(State(app): State<App>) -> Reply {
     app.run(|s| {
-        let cfg = crate::channels::Config::load();
+        let cfg = crate::preferences::channels(&s.db)?;
         crate::notify::sync(&s.db, &cfg, false)?;
         crate::notify::status(&s.db, &cfg)
     })
@@ -636,7 +769,7 @@ async fn notify_action(
     Json(v): Json<Value>,
 ) -> Reply {
     app.run(move |s| {
-        let cfg = crate::channels::Config::load();
+        let cfg = crate::preferences::channels(&s.db)?;
         crate::notify::sync(&s.db, &cfg, false)?;
         crate::notify::action(&mut s.db, &action, &v, now())
     })
@@ -645,25 +778,20 @@ async fn notify_action(
 async fn deliveries(app: App, transport: crate::channels::Transport) {
     let mut last = 0;
     loop {
-        let cfg = Arc::new(
-            tokio::task::spawn_blocking(crate::channels::Config::load)
-                .await
-                .unwrap_or_default(),
-        );
-        let registry = cfg.clone();
         let scan = now() - last >= 30;
         let claimed = app
-            .run(move |s| {
+            .execute(move |s| {
+                let registry = crate::preferences::channels(&s.db)?;
                 let tx = s.db.transaction()?;
                 crate::notify::sync(&tx, &registry, false)?;
                 if scan {
                     crate::notify::generate(&tx, now())?;
                 }
                 tx.commit()?;
-                crate::notify::claim(&mut s.db, now())
+                Ok((crate::notify::claim(&mut s.db, now())?, registry))
             })
             .await;
-        if let Ok(Json(task)) = claimed {
+        if let Ok((task, cfg)) = claimed {
             if scan {
                 last = now()
             }
@@ -817,4 +945,64 @@ fn reserve_storage_before_backup() {
     assert!(!enough_space(4000000, 100));
     assert!(!enough_space(10000000, 3000000));
     assert!(enough_space(11000000, 3000000));
+}
+
+#[test]
+fn secure_and_lan_sessions_are_separate() {
+    assert!(session_cookie(false, "a").starts_with("__Host-radar=a;"));
+    assert!(session_cookie(false, "a").contains("; Secure"));
+    assert!(!session_cookie(true, "a").contains("; Secure"));
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        "radar-lan=test; __Host-radar=safe".parse().unwrap(),
+    );
+    assert_eq!(cookie(&h, true), "test");
+    assert_eq!(cookie(&h, false), "safe");
+    for lan in [true, false] {
+        let clear = session_cookie(lan, "");
+        assert!(clear.contains("HttpOnly;") && clear.contains("SameSite=Strict; Max-Age=0"));
+    }
+}
+
+#[test]
+fn first_admin_is_created_once_and_onboarding_resumes() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db::init(&db)?;
+    assert!(needs_admin(&db)?);
+    assert!(hash_password("密码太短").is_err());
+    create_admin(&mut db, "initial")?;
+    assert!(!needs_admin(&db)?);
+    assert!(create_admin(&mut db, "replacement").is_err());
+    assert_eq!(
+        db.query_row("SELECT hash FROM admin", [], |r| r.get::<_, String>(0))?,
+        "initial"
+    );
+    let src = crate::preferences::source(&db)?;
+    let mut options = json!({"onboarding":true,"key":"sample","minutes":0,"automatic":true});
+    assert!(crate::preferences::save(&mut db, &src, options.clone(), 1800000000).is_err());
+    assert_eq!(
+        crate::preferences::onboarding(&db)?.as_deref(),
+        Some("source")
+    );
+    options["minutes"] = json!(18);
+    let saved = crate::preferences::save(&mut db, &src, options.clone(), 1800000000)?;
+    assert!(saved.automatic && saved.configured());
+    db::init(&db)?;
+    assert_eq!(
+        crate::preferences::onboarding(&db)?.as_deref(),
+        Some("channels")
+    );
+    assert!(crate::preferences::save(&mut db, &saved, options, 1800000001).is_err());
+    Ok(())
+}
+#[test]
+fn existing_admin_skips_onboarding() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db::init(&db)?;
+    db.execute("INSERT INTO admin VALUES (1,'existing')", [])?;
+    db::init(&db)?;
+    assert!(!needs_admin(&db)?);
+    assert!(crate::preferences::onboarding(&db)?.is_none());
+    Ok(())
 }

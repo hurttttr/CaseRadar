@@ -5,7 +5,7 @@
 ## 1. 准备版本
 
 - 正式版使用 `v主版本.次版本.修订号`。不兼容改动升主版本，兼容新功能升次版本，修复升修订号。预发布使用 `-alpha.1`、`-beta.1` 或 `-rc.1` 等后缀。
-- 同步修改 `Cargo.toml` 中的版本（去掉 v）、运行 `cargo check` 更新 `Cargo.lock`，并将 `compose.yaml` 默认镜像固定到完整标签。
+- 同步修改 `Cargo.toml` 中的版本（去掉 v）、运行 `cargo check` 更新 `Cargo.lock`，并确认 `compose.yaml` 默认使用 `hurttttr/caseradar:latest`。离线安装和候选版通过 `MONITOR_IMAGE` 指定对应版本。
 - 更新 [CHANGELOG](../CHANGELOG.md)，复制[发布说明模板](release-template.md)到独立文件，写清用户影响、升级、备份、回滚和未验证范围。参考 [v0.1.0](releases/v0.1.0.md)。
 - 执行 `cargo test --locked` 或 `./verify.ps1`，检查 `docker compose config --images`。合并到 main 后确认目标提交，避免重复使用已发布的标签。
 

@@ -6,6 +6,7 @@ mod ledger;
 mod monitor;
 mod notify;
 mod panel;
+mod preferences;
 mod pricing;
 mod review;
 mod steamdt;

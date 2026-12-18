@@ -32,7 +32,7 @@
 
 ## 快速部署
 
-适用于安装了 Docker Engine 和 Compose v2 的 Linux x86_64 主机。在新目录中执行，首次启动无需 API 密钥。
+适用于安装了 Docker Engine 和 Compose v2 的 Linux x86_64 主机。在新目录中执行，首次启动无需 API 密钥。Compose 默认使用 `hurttttr/caseradar:latest`。
 
 ```sh
 mkdir caseradar && cd caseradar
@@ -42,14 +42,19 @@ sudo chown 10001:10001 data
 sudo chmod 700 data
 docker compose pull
 docker compose up -d
-docker compose exec monitor /app/case-monitor admin setup
 docker compose ps
 ```
 
-按提示设置至少 12 个字符的管理员密码，在宿主机打开 [localhost:18760](http://localhost:18760)。可下载 [示例 CSV](tests/fixtures/sample.csv)，在「总览 → 导入 CSV」中预览后确认。样例使用固定日期，过期报价只适合历史回放。
+在宿主机打开 [localhost:18760](http://localhost:18760)，按首次设置引导创建管理员密码、设置 SteamDT 采集、按需添加通知渠道。首次设置前请限制访问，首位成功提交密码的访问者会成为管理员。使用旧版镜像时，如页面提示需要控制台初始化，请执行 `docker compose exec monitor /app/case-monitor admin setup`。
+
+没有 SteamDT 密钥时，选择「暂不接入，先用 CSV」。可下载 [示例 CSV](tests/fixtures/sample.csv)，在「总览 → 导入 CSV」中预览后确认。样例使用固定日期，过期报价只适合历史回放。
 
 > [!IMPORTANT]
-> 服务默认只监听宿主机回环地址。NAS 远程访问请使用 HTTPS 反向代理。升级前先备份 `data/`，保管好 `secrets/`。已有实例请按[升级步骤](docs/deployment.md#升级与回滚)操作。
+> 服务默认只监听宿主机回环地址。可信内网可以[开启 HTTP 访问](docs/deployment.md#内网-http-模式)，公网访问请使用 HTTPS 反向代理。升级前先备份 `data/`，保管好 `secrets/`。已有实例请按[升级步骤](docs/deployment.md#升级与回滚)操作。
+
+## 网页设置
+
+登录后打开「更多」。在「采集设置」中录入 SteamDT 密钥、开关自动采集、调整周期和单件手续费。在「管理通知渠道」中添加 Bark、Webhook、Telegram、邮件或 OneBot，再到「通知与渠道」测试收件并订阅。网页设置保存后生效，无需重启。网页凭据会以明文写入数据库和备份，请限制访问权限。
 
 ## 部署与使用
 
@@ -66,7 +71,6 @@ Rust 单进程内嵌静态资源，使用 SQLite 持久化。安装 Rust stable 
 ```sh
 cargo test --locked
 cargo build --release --locked
-./target/release/case-monitor admin setup
 ./target/release/case-monitor serve
 ```
 

@@ -232,7 +232,7 @@ pub fn finish(
         }
         Outcome::Data(data) => {
             samples = data;
-            (fresh, priced) = record(&tx, &samples, now, rules())?;
+            (fresh, priced) = record(&tx, &samples, now, src.fees)?;
             count = 0;
             "采集成功"
         }
@@ -309,8 +309,11 @@ pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
     )? {
         status["paused"] = json!("备份空间不足，自动行情暂停");
     }
+    if !src.automatic && status["paused"] == "" {
+        status["paused"] = json!("自动采集已关闭，可手动采集");
+    }
     status["configured"] = json!(src.configured());
-    status["fees"] = json!(rules());
+    status["fees"] = json!(src.fees);
     status["interval"] = json!(src.interval);
     let total=db.query_row("SELECT count(*),count(CASE WHEN result='采集成功' THEN 1 END),COALESCE(sum(expected),0),COALESCE(sum(fresh),0),COALESCE(sum(priced),0) FROM poll_runs WHERE started>=? AND finished IS NOT NULL",[now-86400],|r|Ok(json!({"runs":r.get::<_,i64>(0)?,"ok":r.get::<_,i64>(1)?,"expected":r.get::<_,i64>(2)?,"fresh":r.get::<_,i64>(3)?,"priced":r.get::<_,i64>(4)?})))?;
     status["day"] = total;

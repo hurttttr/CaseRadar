@@ -15,5 +15,5 @@ if not re.fullmatch(version, tag) or len(tag) > 128:
 package = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]
 if tag != "v" + package["version"]:
     raise SystemExit("Release tag must match Cargo.toml")
-if "${MONITOR_IMAGE:-hurttttr/caseradar:" + tag + "}" not in Path("compose.yaml").read_text():
-    raise SystemExit("Pin compose.yaml to the release tag")
+if "${MONITOR_IMAGE:-hurttttr/caseradar:latest}" not in Path("compose.yaml").read_text(encoding="utf-8"):
+    raise SystemExit("Compose must default to the latest stable image")
