@@ -1,6 +1,6 @@
 services:
   monitor:
-    image: ${MONITOR_IMAGE:-case-monitor:m5}
+    image: ${MONITOR_IMAGE:-hurttttr/caseradar:v0.1.0}
     mem_limit: 128m
     cpus: 1.0
     pids_limit: 64
@@ -35,7 +35,3 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
-
-
-
-
