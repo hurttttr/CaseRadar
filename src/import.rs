@@ -26,12 +26,16 @@ pub fn timestamp(s: &str) -> Result<i64> {
     Ok(time.timestamp())
 }
 
+pub fn valid_category(s: &str) -> bool {
+    matches!(s, "case" | "capsule" | "package" | "terminal" | "skin")
+}
+
 fn parse(row: &StringRecord) -> Result<Quote> {
     ensure!(
         !row[0].is_empty() && row[0].len() <= 512 && !row[0].chars().any(char::is_control),
         "无效商品名"
     );
-    ensure!(matches!(&row[1], "case" | "capsule"), "未知品类");
+    ensure!(valid_category(&row[1]), "未知品类");
     ensure!(
         matches!(&row[2], "STEAM" | "BUFF" | "UU"),
         "平台未启用或未知"

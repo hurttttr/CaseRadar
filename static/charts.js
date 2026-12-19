@@ -14,8 +14,13 @@ function clearTrend() {
   pendingPlot = null;
   plotObserver.disconnect();
 }
-function historyFor(id) {
-  const path = "items/" + id + "/history?days=" + $("days").value;
+function historyFor(id, daily = false) {
+  const path =
+    "items/" +
+    id +
+    "/history?days=" +
+    $("days").value +
+    (daily ? "&daily=true" : "");
   if (historyCache?.path === path) return historyCache.request;
   historyJob?.abort();
   historyJob = new AbortController();
@@ -39,7 +44,8 @@ function draw() {
       '<div class="empty">导入含费成本与 Steam 净到后查看折扣趋势</div>';
     return;
   }
-  $("trendTitle").textContent = "折扣趋势 · " + i.name;
+  $("trendTitle").textContent =
+    (seriesType(i) === "intraday" ? "折扣趋势 · " : "每日趋势 · ") + i.name;
   box.innerHTML = '<div class="empty">读取历史…</div>';
   pendingPlot = () => showSeries(box, i, false, g);
   plotObserver.observe(box);
@@ -59,14 +65,35 @@ function chartTable(headers, rows) {
 }
 async function showSeries(box, i, detail, g) {
   let h;
+  const metric = seriesType(i);
   try {
-    h = await historyFor(i.id);
+    h = await historyFor(i.id, metric !== "intraday");
   } catch (e) {
     if (e.name !== "AbortError" && box.isConnected && g === version)
       box.textContent = "历史读取失败，请刷新重试";
     return;
   }
   if (!data || !box.isConnected || g !== version) return;
+  if (h.daily) return dailyPlot(box, h, metric);
+  if (!h.points.length && i.direct?.net && i.choices.length) {
+    box.innerHTML =
+      "<small>当前估算 · 暂无已核实的历史净额</small>" +
+      i.choices
+        .filter((c) => c.expires >= current())
+        .map((c) =>
+          row(
+            esc(c.platform) + " · " + money(c.cost),
+            "<b>" + c.ratio + " 折</b>",
+          ),
+        )
+        .join("") +
+      "<small>Steam 预计净到 " +
+      money(i.direct.net) +
+      " · 目标买入上限 " +
+      money(i.ceiling) +
+      "</small>";
+    return;
+  }
   if (!h.points.length) {
     box.innerHTML =
       '<div class="empty">区间内没有可净算的双侧报价<br>共 ' +
@@ -75,11 +102,16 @@ async function showSeries(box, i, detail, g) {
     return;
   }
   const all = h.points,
-    colors = ["blue", "warn", "good"],
-    labels = ["BUFF 含费", "UU 含费", "Steam 净到"],
-    prices = (p) => [p.prices.BUFF?.cost, p.prices.UU?.cost, p.best.net],
+    colors = ["blue", "warn", "c5Line", "good"],
+    labels = ["BUFF 含费", "UU 含费", "C5 含费", "Steam 净到"],
+    prices = (p) => [
+      p.prices.BUFF?.cost,
+      p.prices.UU?.cost,
+      p.prices.C5?.cost,
+      p.best.net,
+    ],
     target = i.target / 1000;
-  const toggle = [true, true, true];
+  const toggle = [true, true, true, true];
   let count = all.length,
     selected = count - 1;
   const controls = detail
@@ -96,14 +128,19 @@ async function showSeries(box, i, detail, g) {
                 '" data-line="' +
                 k +
                 '" aria-pressed="true">' +
-                ["━ ", "┅ ", "··· "][k] +
+                ["━ ", "┅ ", "··· ", "━ "][k] +
                 l +
                 "</button>",
             )
             .join("")) +
       '<button data-zoom="in">放大</button><button data-zoom="out">缩小</button><button data-zoom="reset">重置</button></div>'
     : "";
-  box.innerHTML = controls + '<div class="series"></div>';
+  box.innerHTML =
+    (h.estimated
+      ? "<small>自动采集 · 每个时间段显示最后一次有效折扣</small>"
+      : "") +
+    controls +
+    '<div class="series"></div>';
   const host = box.querySelector(".series");
   function paint() {
     const start = Math.max(
@@ -169,8 +206,8 @@ async function showSeries(box, i, detail, g) {
       for (let k = 0; k < vals[0].length; k++) {
         if (price && !toggle[k]) continue;
         const group = (j) =>
-          price && k < 2
-            ? points[j].prices[["BUFF", "UU"][k]]?.part
+          price && k < 3
+            ? points[j].prices[["BUFF", "UU", "C5"][k]]?.part
             : points[j].segment;
         let path = "",
           marks = "";
@@ -202,7 +239,7 @@ async function showSeries(box, i, detail, g) {
           '"><path d="' +
           path +
           '" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="' +
-          ["none", "7 3", "2 2"][k] +
+          ["none", "7 3", "2 2", "10 2"][k] +
           '"/>' +
           marks +
           "</g>";
@@ -272,6 +309,7 @@ async function showSeries(box, i, detail, g) {
         ? [
             local(p.at),
             ...prices(p).map((v, n) => labels[n] + " " + money(v)),
+            ...(p.bid ? ["Steam 求购 " + money(p.bid)] : []),
             p.best.platform + " 最优 " + p.best.ratio + " 折",
           ].join(" · ")
         : fields(p).join(" · ");
@@ -612,4 +650,110 @@ function analysisCharts(r, f) {
       };
     }
   };
+}
+
+function seriesType(i) {
+  const selected = $("seriesMode").value;
+  return selected === "auto"
+    ? i.mode === "daily"
+      ? "median"
+      : "intraday"
+    : selected;
+}
+
+function dailyPlot(box, h, metric) {
+  const label = {
+    median: "Steam 成交中位价（美元）",
+    sold: "滚动 24 小时成交量（件）",
+    ratio: "每日最后一次有效折扣（折）",
+  }[metric];
+  const date = (d) => new Date(d * 86400000).toISOString().slice(0, 10);
+  const pts = h.points
+    .map((p) => ({
+      day: p.day,
+      at: metric === "ratio" ? p.best?.at : p.at,
+      value: metric === "ratio" ? p.best?.ratio : p[metric],
+    }))
+    .filter((p) => p.value != null);
+  const head =
+    "<small>" +
+    label +
+    " · 有效 " +
+    pts.length +
+    " / " +
+    (h.end - h.start + 1) +
+    " 天</small>";
+  if (!pts.length || (masked && metric === "median")) {
+    box.innerHTML =
+      head +
+      '<div class="empty">' +
+      (!pts.length ? "暂无有效记录，缺失日期不补零" : "金额已隐藏") +
+      "</div>";
+    return;
+  }
+  const fmt = (v) =>
+    metric === "median"
+      ? "$" + (v / 100).toFixed(2)
+      : metric === "sold"
+        ? Math.round(v).toLocaleString("zh-CN")
+        : (+v).toFixed(2);
+  const width = Math.max(280, box.clientWidth);
+  const values = pts.map((p) => +p.value);
+  const low = Math.min(...values),
+    high = Math.max(...values);
+  const x = (d) => 70 + ((width - 86) * (d - h.start)) / (h.end - h.start);
+  const y = (v) => (high === low ? 65 : 112 - (94 * (v - low)) / (high - low));
+  let path = "",
+    marks = "";
+  pts.forEach((p, j) => {
+    const join = pts[j - 1]?.day === p.day - 1;
+    path += (join ? "L" : "M") + x(p.day) + " " + y(p.value);
+    marks +=
+      '<circle cx="' +
+      x(p.day) +
+      '" cy="' +
+      y(p.value) +
+      '" r="' +
+      (join ? 2 : 3) +
+      '" fill="var(--blue)"><title>' +
+      local(p.at) +
+      " · " +
+      fmt(p.value) +
+      "</title></circle>";
+  });
+  box.innerHTML =
+    head +
+    '<div class="series"><svg role="img" aria-label="' +
+    label +
+    '" viewBox="0 0 ' +
+    width +
+    ' 148">' +
+    '<text x="0" y="22">' +
+    fmt(high) +
+    "</text>" +
+    (high === low ? "" : '<text x="0" y="116">' + fmt(low) + "</text>") +
+    '<path d="' +
+    path +
+    '" stroke="var(--blue)" fill="none" stroke-width="2"/>' +
+    marks +
+    '<text x="4" y="140">' +
+    date(h.start) +
+    '</text><text text-anchor="end" x="' +
+    (width - 4) +
+    '" y="140">' +
+    date(h.end) +
+    "</text></svg></div>" +
+    "<details><summary>最近 " +
+    local(pts.at(-1).at) +
+    " · " +
+    fmt(pts.at(-1).value) +
+    "　查看明细</summary>" +
+    chartTable(
+      ["北京时间", label],
+      pts
+        .slice()
+        .reverse()
+        .map((p) => [local(p.at), fmt(p.value)]),
+    ) +
+    "</details>";
 }

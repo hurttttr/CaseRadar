@@ -202,11 +202,24 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             best["ratio"].as_str().unwrap_or("—"),
             crate::pricing::local(time)
         );
+        let direct = snap["source"] == "steam-direct";
+        let body = if direct {
+            format!(
+                "{} · {} · 买入 ¥{:.2} · 预计净到 ¥{:.2}\n{}",
+                body,
+                best["platform"].as_str().unwrap_or(""),
+                best["cost"].as_i64().unwrap_or_default() as f64 / 100.,
+                best["net"].as_i64().unwrap_or_default() as f64 / 100.,
+                best["url"].as_str().unwrap_or("")
+            )
+        } else {
+            body
+        };
         let at: i64 = r.get(1)?;
-        let existing = if priority {
+        let existing = if priority || direct {
             None
         } else {
-            db.query_row("SELECT id FROM notify_events WHERE kind='deal' AND at<=?1 AND at>?1-300 AND NOT EXISTS(SELECT 1 FROM deliveries WHERE event=notify_events.id AND attempts>0) ORDER BY at DESC LIMIT 1",[at],|r|r.get::<_,String>(0)).optional()?
+            db.query_row("SELECT id FROM notify_events WHERE kind='deal' AND title='折扣达标' AND at<=?1 AND at>?1-300 AND NOT EXISTS(SELECT 1 FROM deliveries WHERE event=notify_events.id AND attempts>0) ORDER BY at DESC LIMIT 1",[at],|r|r.get::<_,String>(0)).optional()?
         };
         let key = existing.unwrap_or_else(|| format!("alert:{id}"));
         event(
@@ -214,7 +227,11 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             &key,
             if priority { "priority" } else { "deal" },
             at,
-            "折扣达标",
+            if direct {
+                "低于七折"
+            } else {
+                "折扣达标"
+            },
             &body,
             Some(id),
         )?;
@@ -222,7 +239,7 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             "INSERT INTO notify_members VALUES(?,?,?)",
             params![id, key, body],
         )?;
-        if !priority {
+        if !priority && !direct {
             db.execute("UPDATE deliveries SET next=(SELECT at+300 FROM notify_events WHERE id=?1) WHERE event=?1 AND attempts=0",[&key])?;
             db.execute("UPDATE notify_events SET body=(SELECT group_concat(line,char(10)) FROM notify_members WHERE event=?1) WHERE id=?1",[&key])?;
         }
@@ -313,6 +330,8 @@ fn valid(db: &Connection, kind: &str, id: Option<i64>, now: i64) -> Result<bool>
     match kind{
  "due"=>Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lots WHERE id=? AND available<=? AND qty>COALESCE((SELECT sum(qty) FROM sales WHERE lot=lots.id AND state!='cancelled'),0))",params![id,now],|r|r.get(0))?),
  "deal"|"priority"=>{
+ let direct:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM market_samples m LEFT JOIN watch w ON w.item=m.item WHERE m.item=a.item AND coalesce(w.enabled,1)=1 AND m.at=(SELECT max(at) FROM market_samples WHERE item=a.item) AND m.expires>=?2 AND m.cost*10<m.net*7 AND m.platform=json_extract(a.snapshot,'$.best.platform') AND m.cost=json_extract(a.snapshot,'$.best.cost') AND m.net=json_extract(a.snapshot,'$.best.net')) FROM alerts a WHERE a.id=?1 AND json_extract(a.snapshot,'$.source')='steam-direct'",params![id,now],|r|r.get(0)).optional()?;
+ if let Some(active)=direct{return Ok(active)}
  let row:Option<(String,String,i64)>=db.query_row("SELECT a.snapshot,l.quotes_json,coalesce(w.target,7000) FROM alerts a JOIN live_items l ON l.item=a.item LEFT JOIN watch w ON w.item=a.item WHERE a.id=? AND COALESCE(w.enabled,1)",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
  let Some((snapshot,quotes,target))=row else{return Ok(false)};
  let snap:Value=serde_json::from_str(&snapshot)?;

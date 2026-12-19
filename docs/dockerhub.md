@@ -1,6 +1,6 @@
-# CaseRadar · CS2 箱子与胶囊行情面板
+# CaseRadar · CS2 饰品行情面板
 
-在自己的 NAS 或 Linux 主机上比较 BUFF、悠悠有品的含费买价与 Steam 净到手价，跟踪折扣变化，复盘库存和实际到账。支持 CSV 导入，可选接入 SteamDT。默认仅站内提醒，不执行自动交易。
+在自己的 NAS 或 Linux 主机上比较 BUFF、悠悠有品、C5 的含费买价与 Steam 净到手价，跟踪折扣变化，复盘库存和实际到账。支持 CSV 导入，可选接入 SteamDT。默认仅站内提醒，不执行自动交易。
 
 [GitHub 源码](https://github.com/hurttttr/CaseRadar) · [版本说明与离线包](https://github.com/hurttttr/CaseRadar/releases) · [部署与回滚](https://github.com/hurttttr/CaseRadar/blob/main/docs/deployment.md) · [反馈问题](https://github.com/hurttttr/CaseRadar/issues)
 
@@ -13,7 +13,7 @@
 | 标签 | 适用场景 |
 | --- | --- |
 | `hurttttr/caseradar:latest` | 跟随最新正式版 |
-| `hurttttr/caseradar:v0.2.0` | 固定到指定版本，适合长期运行 |
+| `hurttttr/caseradar:v0.3.0` | 固定到指定版本，适合长期运行 |
 | `vX.Y.Z-rc.N` | 候选版本，发布时可用，建议单独测试 |
 
 ```sh

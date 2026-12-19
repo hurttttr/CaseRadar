@@ -1,0 +1,231 @@
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub fn url(platform: &str, id: &str) -> Option<String> {
+    if id.is_empty() || id.len() > 24 || !id.bytes().all(|c| c.is_ascii_digit()) || id == "0" {
+        return None;
+    }
+    Some(match platform {
+        "BUFF" => format!("https://buff.163.com/goods/{id}"),
+        "UU" => format!("https://www.youpin898.com/market/goods-list?templateId={id}"),
+        "C5" => format!("https://www.c5game.com/csgo/{id}/item/sell"),
+        _ => return None,
+    })
+}
+
+pub fn save(db: &Connection, item: &Value, run: i64, fx: &Value, t: i64) -> Result<()> {
+    let direct = &item["direct"];
+    let Some(steam_at) = direct["at"].as_i64() else {
+        return Ok(());
+    };
+    let id = item["id"].as_i64().unwrap();
+    let best = &item["choices"][0];
+    let previous=db.query_row("SELECT cost*10<net*7,at FROM market_samples WHERE item=? AND cost IS NOT NULL ORDER BY at DESC LIMIT 1",[id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,i64>(1)?))).optional()?;
+    let price = |p: &str| {
+        item["choices"]
+            .as_array()?
+            .iter()
+            .find(|v| v["platform"] == p)?["cost"]
+            .as_i64()
+    };
+    let cost = best["cost"].as_i64();
+    let net = direct["net"].as_i64();
+    let changed=db.execute("INSERT OR IGNORE INTO market_samples(item,at,steam_at,run,currency,original,fx_micros,bid,net,buff,uu,c5,platform,cost,ratio,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![id,t,steam_at,run,direct["currency"].as_str(),direct["bid"].as_i64(),if direct["currency"]=="USD"{fx["micros"].as_i64()}else{None},direct["cny"].as_i64(),net,price("BUFF"),price("UU"),price("C5"),best["platform"].as_str(),cost,best["ratio"].as_str(),best["expires"].as_i64()])?;
+    if item["mode"] == "daily"
+        || changed == 0
+        || previous.is_some_and(|(below, at)| below && t - at < 1800)
+    {
+        return Ok(());
+    }
+    if let (Some(cost), Some(net)) = (cost, net)
+        && cost * 10 < net * 7
+    {
+        let mut best = best.clone();
+        best["bid"] = direct["cny"].clone();
+        best["url"] = item["links"][best["platform"].as_str().unwrap()].clone();
+        if let Some(q) = item["quotes"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|q| q["platform"] == best["platform"]))
+        {
+            best["ask"] = q["ask"].clone();
+            best["fee"] = q["fee"].clone();
+        }
+        let snapshot = json!({"best":best,"target":7000,"source":"steam-direct","steamAt":steam_at,"version":2});
+        db.execute(
+            "INSERT INTO alerts(item,at,snapshot) VALUES(?,?,?)",
+            params![id, t, snapshot.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
+const DAY: i64 = 86400;
+
+pub fn snapshot(
+    db: &Connection,
+    id: i64,
+    t: i64,
+    sold: Option<i64>,
+    median: Option<i64>,
+) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM tracking t LEFT JOIN watch w ON w.item=t.item WHERE t.item=? AND coalesce(w.enabled,1)=1) AND NOT EXISTS(SELECT 1 FROM service_state WHERE key='low_space' AND value='yes')",[id],|r|r.get::<_,bool>(0))? {return Ok(())}
+    if let Some(n) = sold {
+        tx.execute(
+            "INSERT OR REPLACE INTO market_volume VALUES(?,?,?)",
+            params![id, t, n],
+        )?;
+    }
+    // First complete observation for each Shanghai date. Never add rolling volumes.
+    tx.execute("INSERT INTO market_days VALUES(?,?,?,?,?) ON CONFLICT(item,day) DO UPDATE SET at=excluded.at,sold=excluded.sold,median_usd=excluded.median_usd WHERE (market_days.median_usd IS NULL OR market_days.sold IS NULL) AND (excluded.median_usd IS NOT NULL AND excluded.sold IS NOT NULL)",params![id,(t+28800)/DAY,t,sold,median])?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn daily(db: &Connection, id: i64, days: i64, now: i64) -> Result<Value> {
+    anyhow::ensure!(matches!(days, 7 | 30 | 90 | 365), "区间无效");
+    let end = (now + 28800) / DAY;
+    let start = end - days + 1;
+    let mut dates = BTreeMap::new();
+    let mut stmt = db.prepare(
+        "SELECT day,at,sold,median_usd FROM market_days WHERE item=? AND day BETWEEN ? AND ?",
+    )?;
+    let mut rows = stmt.query(params![id, start, end])?;
+    while let Some(r) = rows.next()? {
+        let day = r.get::<_, i64>(0)?;
+        dates.insert(day,json!({"day":day,"at":r.get::<_,i64>(1)?,"sold":r.get::<_,Option<i64>>(2)?,"median":r.get::<_,Option<i64>>(3)?}));
+    }
+    // Include pre-migration prices. Pick the latest valid synchronized pair per day.
+    let mut stmt=db.prepare("SELECT (at+28800)/86400,max(at),cost,net,ratio,platform FROM market_samples WHERE item=? AND at BETWEEN ? AND ? AND cost IS NOT NULL AND net IS NOT NULL GROUP BY 1")?;
+    let mut rows = stmt.query(params![id, start * DAY - 28800, now])?;
+    while let Some(r) = rows.next()? {
+        let day = r.get::<_, i64>(0)?;
+        let point = dates.entry(day).or_insert_with(|| json!({"day":day}));
+        point["best"] = json!({"at":r.get::<_,i64>(1)?,"cost":r.get::<_,i64>(2)?,"net":r.get::<_,i64>(3)?,"ratio":r.get::<_,String>(4)?,"platform":r.get::<_,String>(5)?});
+    }
+    Ok(
+        json!({"daily":true,"start":start,"end":end,"points":dates.into_values().collect::<Vec<_>>()}),
+    )
+}
+
+pub fn history(db: &Connection, id: i64, start: i64, end: i64) -> Result<Option<Value>> {
+    let mut stmt=db.prepare("SELECT at,bid,net,buff,uu,c5,platform,cost,ratio FROM market_samples WHERE item=? AND at BETWEEN ? AND ? ORDER BY at")?;
+    let mut rows = stmt.query(params![id, start, end])?;
+    let mut points = BTreeMap::new();
+    let mut samples = 0;
+    let mut valid = 0;
+    let mut segment = 0;
+    let mut last = 0;
+    let mut parts = [0; 3];
+    let mut present = [false; 3];
+    let (first,last_at):(i64,i64)=db.query_row("SELECT coalesce(min(at),0),coalesce(max(at),0) FROM market_samples WHERE item=? AND at BETWEEN ? AND ?",params![id,start,end],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let step = (last_at - first) / 720 + 1;
+    while let Some(r) = rows.next()? {
+        samples += 1;
+        let at: i64 = r.get(0)?;
+        let Some(cost) = r.get::<_, Option<i64>>(7)? else {
+            last = 0;
+            continue;
+        };
+        valid += 1;
+        if last == 0 || at - last > 900 {
+            segment += 1;
+            present.fill(false);
+        }
+        last = at;
+        let index = ((at - first) / step).min(719);
+        let mut prices = json!({});
+        for (j, p) in ["BUFF", "UU", "C5"].iter().enumerate() {
+            let amount = r.get::<_, Option<i64>>(3 + j)?;
+            if let Some(c) = amount {
+                if !present[j] {
+                    parts[j] += 1;
+                }
+                prices[*p] = json!({"cost":c,"part":parts[j]});
+            }
+            present[j] = amount.is_some();
+        }
+        points.insert(index,json!({"index":index,"at":at,"bid":r.get::<_,i64>(1)?,"segment":segment,"prices":prices,
+        "best":{"cost":cost,"net":r.get::<_,i64>(2)?,"platform":r.get::<_,String>(6)?,"ratio":r.get::<_,String>(8)?}}));
+    }
+    if valid == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"points":points.into_values().collect::<Vec<_>>(),"start":start,"end":end,"samples":samples,"valid":valid,"estimated":true}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const T: i64 = 1797612800;
+    fn sample(cost: i64, t: i64) -> Value {
+        json!({"id":1,"name":"Fever Case","links":{"C5":url("C5","1229154709812346880")},"direct":{"at":t,"currency":"USD","bid":17,"cny":115,"net":100},"quotes":[{"platform":"C5","ask":cost,"fee":0}],
+        "choices":[{"at":t,"platform":"C5","cost":cost,"ratio":crate::pricing::discount(cost.into(),100,100),"expires":t+899,"net":100}]})
+    }
+    #[test]
+    fn daily_rollover_missing_days_and_no_alerts() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        crate::db::init(&db)?;
+        crate::panel::settings(&db, &json!({"name":"Test Skin","category":"skin"}), T)?;
+        let midnight = ((T + 28800) / DAY + 1) * DAY - 28800;
+        snapshot(&db, 1, midnight - 1, Some(10), None)?;
+        snapshot(&db, 1, midnight, Some(0), Some(50))?;
+        snapshot(&db, 1, midnight + 100, Some(25), Some(55))?;
+        snapshot(&db, 1, midnight + 2 * DAY, Some(12), Some(60))?;
+        let mut item = sample(60, midnight);
+        item["mode"] = json!("daily");
+        save(&db, &item, 0, &json!({}), midnight)?;
+        let h = daily(&db, 1, 7, midnight + 2 * DAY)?;
+        assert_eq!(h["points"].as_array().unwrap().len(), 3);
+        assert!(h["points"][0]["median"].is_null());
+        assert_eq!(h["points"][1]["median"], 50);
+        assert_eq!(h["points"][1]["sold"], 0);
+        assert_eq!(h["points"][1]["best"]["cost"], 60);
+        assert_eq!(h["points"][2]["day"], midnight / DAY + 3);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM alerts", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+    #[test]
+    fn strict_crossings_links_and_trend() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        crate::db::init(&db)?;
+        db.execute("INSERT INTO items VALUES(1,'Fever Case','case')", [])?;
+        db.execute("INSERT INTO channels(id,kind,mask,fp,shared,allowed,active,verified,events,quiet_start,quiet_end) VALUES('a','onebot','group','fingerprint',1,1,1,1,'[\"deal\"]',0,0)",[])?;
+        let fx = json!({"micros":6764706});
+        for (j, n) in [70, 69, 69, 71, 69].into_iter().enumerate() {
+            let t = T + j as i64 * 300;
+            save(&db, &sample(n, t), 1, &fx, t)?;
+            save(&db, &sample(n, t), 1, &fx, t)?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM alerts", [], |r| r.get::<_, i64>(0))?,
+                [0, 1, 1, 1, 2][j]
+            );
+            if j == 1 {
+                crate::notify::generate(&db, t)?;
+                let job = crate::notify::claim(&mut db, t)?;
+                assert!(
+                    job["payload"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("1229154709812346880/item/sell")
+                );
+            }
+        }
+        let h = crate::panel::history(&db, 1, 30, T + 1200)?;
+        assert_eq!(h["points"].as_array().unwrap().len(), 5);
+        assert_eq!(h["points"][1]["prices"]["C5"]["cost"], 69);
+        assert_eq!(h["points"][1]["best"]["ratio"], "6.90");
+        assert_eq!(h["points"][1]["bid"], 115);
+        assert!(url("UU", "108492").unwrap().ends_with("templateId=108492"));
+        assert!(url("BUFF", "1?evil").is_none());
+        Ok(())
+    }
+}

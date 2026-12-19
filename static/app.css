@@ -846,3 +846,16 @@ summary {
   margin-top: 12px;
   color: var(--warn);
 }
+#steamProgress { margin-bottom: 6px; }
+.reportDetails > summary {
+  padding: 16px 0;
+  font-weight: 600;
+}
+#stock > h2 {
+  margin-top: 24px;
+}
+
+#dealNotice { margin-bottom: 14px; border-left: 4px solid var(--good); }
+#dealNotice .line { margin-top: 8px; }
+.c5Line {color:#9867dd}
+#filterbar {flex-wrap:wrap}

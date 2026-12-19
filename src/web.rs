@@ -113,6 +113,7 @@ pub fn command(args: &[String]) -> Option<Result<()>> {
     })
 }
 
+mod steam;
 struct Store {
     source: crate::steamdt::Source,
     db: Connection,
@@ -121,12 +122,13 @@ struct Store {
 type Job = Box<dyn FnOnce(&mut Store) + Send>;
 #[derive(Default)]
 struct Auth {
-    sessions: Vec<(String, String, i64)>,
+    sessions: Vec<(String, String, i64, steam::Account)>,
     attempts: Vec<i64>,
 }
 #[derive(Clone)]
 struct App {
     lan: bool,
+    steam: Arc<steam::Service>,
     poll: Arc<Semaphore>,
     tx: mpsc::Sender<Job>,
     auth: Arc<Mutex<Auth>>,
@@ -217,10 +219,10 @@ async fn local_only(
 async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     {
         let a = app.auth.lock().unwrap();
-        let Some((_, csrf, _)) = a
+        let Some((_, csrf, _, _)) = a
             .sessions
             .iter()
-            .find(|(id, _, until)| id == cookie(req.headers(), app.lan) && *until > now())
+            .find(|(id, _, until, _)| id == cookie(req.headers(), app.lan) && *until > now())
         else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
@@ -287,11 +289,12 @@ fn start_session(app: &App) -> Response {
     let id = token();
     let mut a = app.auth.lock().unwrap();
     a.attempts.clear();
-    a.sessions.retain(|(_, _, t)| *t > now());
+    a.sessions.retain(|(_, _, t, _)| *t > now());
     if a.sessions.len() >= 8 {
         a.sessions.remove(0);
     }
-    a.sessions.push((id.clone(), token(), now() + 43200));
+    a.sessions
+        .push((id.clone(), token(), now() + 43200, Default::default()));
     (
         [(header::SET_COOKIE, session_cookie(app.lan, &id))],
         Json(json!(true)),
@@ -324,20 +327,23 @@ async fn initialize(
     Ok(start_session(&app))
 }
 async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Reply {
-    let csrf = app
+    let (csrf, steam_id) = app
         .auth
         .lock()
         .unwrap()
         .sessions
         .iter()
-        .find(|(id, _, _)| id == cookie(&headers, app.lan))
-        .map(|(_, c, _)| c.clone());
+        .find(|(id, _, _, _)| id == cookie(&headers, app.lan))
+        .map(|(_, c, _, a)| (c.clone(), a.id.clone()))
+        .ok_or_else(busy)?;
+    let steam = app.steam.clone();
     app.run(move |s| {
-        let mut value = panel::dashboard(&s.db, now())?;
+        let mut value = steam.dashboard(s)?;
         value["revision"] = json!(s.db.total_changes());
+        value["steamId"] = json!(steam_id);
         value["csrf"] = json!(csrf);
         value["onboarding"] = json!(crate::preferences::onboarding(&s.db)?);
-        value["source"] = crate::monitor::status(&s.db, &s.source, now())?;
+
         Ok(value)
     })
     .await
@@ -365,10 +371,17 @@ async fn confirm(State(app): State<App>, Json(v): Json<Value>) -> Reply {
 #[derive(serde::Deserialize)]
 struct Range {
     days: Option<i64>,
+    daily: Option<bool>,
 }
 async fn history(State(a): State<App>, Path(id): Path<i64>, Query(q): Query<Range>) -> Reply {
-    a.run(move |s| panel::history(&s.db, id, q.days.unwrap_or(30), now()))
-        .await
+    a.run(move |s| {
+        if q.daily.unwrap_or(false) {
+            crate::live::daily(&s.db, id, q.days.unwrap_or(30), now())
+        } else {
+            panel::history(&s.db, id, q.days.unwrap_or(30), now())
+        }
+    })
+    .await
 }
 async fn settings(State(a): State<App>, Json(v): Json<Value>) -> Reply {
     a.run(move |s| panel::settings(&s.db, &v, now())).await
@@ -399,8 +412,8 @@ async fn serve() -> Result<()> {
     let db = open()?;
     let source = crate::preferences::source(&db)?;
     db.execute("DELETE FROM live_items", [])?;
+    crate::monitor::setup(&db)?;
     if source.configured() {
-        crate::monitor::setup(&db)?;
         crate::review::initialize(&db, now(), source.interval)?;
     }
     crate::notify::sync(&db, &crate::preferences::channels(&db)?, true)?;
@@ -417,11 +430,14 @@ async fn serve() -> Result<()> {
     });
     let app = App {
         lan: env::var("LAN_HTTP").as_deref() == Ok("1"),
+        steam: Arc::new(steam::Service::new()?),
         poll: Arc::new(Semaphore::new(1)),
         tx,
         auth: Default::default(),
         login: Arc::new(Semaphore::new(1)),
     };
+    let volumes = tokio::spawn(steam::volumes(app.clone()));
+    let market = tokio::spawn(steam::watch(app.clone()));
     let scheduler = {
         let state = app.clone();
         tokio::spawn(async move {
@@ -439,6 +455,10 @@ async fn serve() -> Result<()> {
     let delivery_task = tokio::spawn(deliveries(app.clone(), transport));
     let maintain_task = tokio::spawn(maintenance(app.clone()));
     let api = Router::new()
+        .route("/steam/login", post(steam::login))
+        .route("/steam/verify", post(steam::verify))
+        .route("/steam/unlink", post(steam::unlink))
+        .route("/steam/inventory", post(steam::inventory))
         .route("/analytics", get(analytics))
         .route("/lots/{id}/cost", patch(correction))
         .route("/notifications/qq-official/status", get(notify_status))
@@ -517,7 +537,7 @@ async fn serve() -> Result<()> {
                     .lock()
                     .unwrap()
                     .sessions
-                    .retain(|(id, _, _)| id != cookie(&h, app.lan));
+                    .retain(|(id, _, _, _)| id != cookie(&h, app.lan));
                 (
                     [(header::SET_COOKIE, session_cookie(app.lan, ""))],
                     Json(json!(true)),
@@ -610,6 +630,10 @@ async fn serve() -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    volumes.abort();
+    let _ = volumes.await;
+    market.abort();
+    let _ = market.await;
     scheduler.abort();
     let _ = scheduler.await;
     delivery_task.abort();
@@ -628,8 +652,9 @@ struct Filters {
     page: Option<usize>,
 }
 async fn opportunities(State(app): State<App>, Query(f): Query<Filters>) -> Reply {
+    let steam = app.steam.clone();
     app.run(move |s| {
-        let mut snapshot = panel::dashboard(&s.db, now())?;
+        let mut snapshot = steam.dashboard(s)?;
         let limit = if let Some(raw) = f.max_ratio {
             let (whole, fraction) = raw.split_once('.').unwrap_or((&raw, ""));
             ensure!(
@@ -699,18 +724,18 @@ async fn collect(app: App, manual: bool) -> Reply {
     let start = std::time::Instant::now();
     let result = src.fetch(&names).await;
     let elapsed = start.elapsed().as_millis() as i64;
+    let steam = app.steam.clone();
     // Once a request has been made, wait for queue capacity to persist its outcome.
     let (tx, rx) = oneshot::channel();
     app.tx
         .send(Box::new(move |s| {
-            let _ = tx.send(crate::monitor::finish(
-                &mut s.db,
-                id,
-                result,
-                now(),
-                elapsed,
-                &src,
-            ));
+            let outcome = crate::monitor::finish(&mut s.db, id, result, now(), elapsed, &src);
+            if outcome.as_ref().is_ok_and(|v| v["result"] == "采集成功")
+                && steam.record(s, None).is_err()
+            {
+                eprintln!("行情历史写入失败")
+            }
+            let _ = tx.send(outcome);
         }))
         .await
         .map_err(|_| busy())?;

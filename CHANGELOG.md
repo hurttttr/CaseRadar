@@ -2,6 +2,15 @@
 
 [发布指南](docs/releasing.md) · [全部版本](https://github.com/hurttttr/CaseRadar/releases)
 
+## [v0.3.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.3.0) · 2026-12-19
+
+- 观察池支持在线添加武器箱、胶囊、礼包、密封终端和枪皮。新增商品默认每日采样，支持手动固定频率或按周自动升降频。原有观察设置保留。
+- SteamDT 按到期时间分批采集，每批最多 36 件，独立记录每件商品的报价来源。支持 Steam 求购直查、BUFF / UU / C5 含费成本比较、七折提醒及可选代理。
+- 新增每日成交中位价、成交量和折扣趋势。缺失日期断开显示。Steam 成交中位价以美元显示，折扣使用人民币成本和预计净到计算。
+- 支持通过 Steam OpenID 关联当前会话并读取公开库存。面板不会自动下单或出售物品。
+
+[安装、升级与限制](docs/releases/v0.3.0.md)
+
 ## [v0.2.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.2.0) · 2026-12-18
 
 - 首次访问即可创建管理员、配置 SteamDT 采集并按需添加通知渠道。支持中途继续，已有管理员的实例升级后跳过引导。

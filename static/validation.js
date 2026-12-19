@@ -47,7 +47,8 @@ function checkSummary(x) {
   );
 }
 function manualQuote(i) {
-  const run = data.source.run;
+  const sample = data.source.samples?.find((q) => q.name === i.name);
+  const run = sample?.run ?? data.source.run;
   const url =
     "https://steamcommunity.com/market/listings/730/" +
     encodeURIComponent(i.name);
@@ -57,7 +58,7 @@ function manualQuote(i) {
     "</b><small>对照 SteamDT 第 " +
     run +
     " 轮 · " +
-    local(data.source.last) +
+    local(sample?.sampled ?? data.source.last) +
     "。请打开原平台和 Steam 出售窗口，按当前最高求购价核实一件。缺少求购或净到时请勿提交。</small>" +
     link("Steam 市场", url) +
     select(
@@ -243,4 +244,3 @@ async function showValidation() {
       );
     };
 }
-

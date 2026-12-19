@@ -10,6 +10,22 @@ pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("../migrations/005_m4.sql"))?;
     db.execute_batch(include_str!("../migrations/006_m5.sql"))?;
     db.execute_batch(include_str!("../migrations/007_validation.sql"))?;
+    db.execute_batch(include_str!("../migrations/008_market.sql"))?;
+    if !db.table_exists(None, "tracking")? {
+        db.pragma_update(None, "foreign_keys", false)?;
+        let migrated = (|| -> Result<()> {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(include_str!("../migrations/009_tracking.sql"))?;
+            ensure!(
+                !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+                "升级后存在无效的商品引用"
+            );
+            tx.commit()?;
+            Ok(())
+        })();
+        db.pragma_update(None, "foreign_keys", true)?;
+        migrated?;
+    }
     Ok(())
 }
 
@@ -70,4 +86,47 @@ pub fn latest(db: &Connection, id: i64, now: i64) -> Result<Vec<Quote>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn upgrade_legacy_items_and_keep_references() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("../migrations/001_quotes.sql"))?;
+    db.execute_batch(include_str!("../migrations/002_panel.sql"))?;
+    db.execute_batch(include_str!("../migrations/008_market.sql"))?;
+    db.execute_batch("INSERT INTO items VALUES(73,'Kilowatt Case','case');
+        INSERT INTO watch VALUES(73,0,6400);
+        INSERT INTO market_volume VALUES(73,1780000000,123);
+        INSERT INTO quotes(item_id,platform,source,source_at,fetched_at,currency,ask_fen) VALUES(73,'BUFF','csv',100,100,'CNY',25);")?;
+    for _ in 0..2 {
+        init(&db)?;
+        crate::monitor::setup(&db)?;
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tracking", [], |r| r.get::<_, i64>(0))?,
+        36
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT target FROM watch WHERE item=73 AND enabled=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        6400
+    );
+    assert_eq!(latest(&db, 73, 200)?[0].ask, Some(25));
+    assert_eq!(
+        db.query_row("SELECT sold FROM market_days WHERE item=73", [], |r| r
+            .get::<_, i64>(0))?,
+        123
+    );
+    for (j, k) in ["package", "terminal", "skin"].iter().enumerate() {
+        db.execute(
+            "INSERT INTO items(market_hash_name,category) VALUES(?,?)",
+            params![format!("item{j}"), k],
+        )?;
+    }
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    assert!(db.execute("DELETE FROM items WHERE id=73", []).is_err());
+    Ok(())
 }

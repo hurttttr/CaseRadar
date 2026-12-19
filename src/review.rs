@@ -211,8 +211,12 @@ pub fn coverage_sample(
     samples: &[Value],
     historical: bool,
 ) -> Result<()> {
-    for (name, _) in crate::steamdt::ITEMS {
-        let Some((item,target))=db.query_row("SELECT id,COALESCE(target,7000) FROM items LEFT JOIN watch ON item=id WHERE market_hash_name=? AND COALESCE(enabled,1)=1",[name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()? else{continue};
+    let mut tracked=db.prepare("SELECT i.id,i.market_hash_name,coalesce(w.target,7000) FROM tracking t JOIN items i ON i.id=t.item LEFT JOIN watch w ON w.item=i.id WHERE coalesce(w.enabled,1)=1 AND t.added<=?1 AND (NOT EXISTS(SELECT 1 FROM poll_runs p JOIN poll_members m ON m.run=p.id WHERE p.started=?1) OR t.item IN (SELECT m.item FROM poll_runs p JOIN poll_members m ON m.run=p.id WHERE p.started=?1))")?;
+    let mut active = tracked.query([started])?;
+    while let Some(row) = active.next()? {
+        let item = row.get::<_, i64>(0)?;
+        let name = row.get::<_, String>(1)?;
+        let target = row.get::<_, i64>(2)?;
         let mut offers = Value::Null;
         if !historical
             && !samples.is_empty()
@@ -344,17 +348,19 @@ pub fn coverage_range(db: &Connection, from: i64, end: i64) -> Result<Value> {
         .query_map([end], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     cadence.push((end, 0));
-    for (name, _) in crate::steamdt::ITEMS {
-        let Some(item) = db
-            .query_row(
-                "SELECT id FROM items WHERE market_hash_name=?",
-                [name],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-        else {
-            continue;
-        };
+    let mut tracked=db.prepare("SELECT i.id,i.market_hash_name FROM items i WHERE EXISTS(SELECT 1 FROM tracking t WHERE t.item=i.id) OR EXISTS(SELECT 1 FROM tracking_events e WHERE e.item=i.id) ORDER BY i.id")?;
+    let mut active = tracked.query([])?;
+    while let Some(row) = active.next()? {
+        let item = row.get::<_, i64>(0)?;
+        let name = row.get::<_, String>(1)?;
+        let modes = db
+            .prepare("SELECT at,mode FROM tracking_events WHERE item=? ORDER BY at")?
+            .query_map([item], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let initial = if modes.is_empty() { "fast" } else { "local" };
+        let mut daily_dates = BTreeSet::new();
         let mut events =
             db.prepare("SELECT at,enabled FROM watch_events WHERE item=? ORDER BY at")?;
         let events = events
@@ -372,7 +378,15 @@ pub fn coverage_range(db: &Connection, from: i64, end: i64) -> Result<Value> {
                     .find(|(at, _)| *at <= slot)
                     .is_none_or(|e| e.1)
                 {
-                    expected += 1
+                    let mode = modes
+                        .iter()
+                        .rev()
+                        .find(|e| e.0 <= slot)
+                        .map(|e| e.1.as_str())
+                        .unwrap_or(initial);
+                    if mode == "fast" || (mode == "daily" && daily_dates.insert(midnight(slot))) {
+                        expected += 1
+                    }
                 }
                 slot += step;
             }
@@ -402,6 +416,7 @@ mod tests {
         let db = Connection::open_in_memory()?;
         db::init(&db)?;
         db.execute_batch(include_str!("../tests/fixtures/review.sql"))?;
+        crate::monitor::setup(&db)?;
         Ok(db)
     }
     #[test]

@@ -8,23 +8,23 @@
 
 | Docker Hub 标签 | 用途 |
 | --- | --- |
-| `hurttttr/caseradar:v0.2.0` | 固定正式版，推荐长期部署 |
+| `hurttttr/caseradar:v0.3.0` | 固定正式版，推荐长期部署 |
 | `hurttttr/caseradar:latest` | 跟随 GitHub 最新正式版，需主动拉取并重建容器 |
-| 如 `v0.2.0-rc.1` | 候选版，只建议在独立目录和测试数据库中试用 |
+| 如 `v0.3.0-rc.1` | 候选版，只建议在独立目录和测试数据库中试用 |
 
 镜像的 `org.opencontainers.image.revision` 标签记录完整 Git 提交编号。需要精确固定镜像时可使用 Docker Hub 提供的 `hurttttr/caseradar@sha256:…` 摘要。
 
 ## 离线安装
 
-从同一 Release 下载 `compose.yaml`、`caseradar-v0.2.0-linux-amd64.tar.gz` 和 `SHA256SUMS`。复制到 NAS 空目录，以 v0.2.0 为例执行以下命令。
+从同一 Release 下载 `compose.yaml`、`caseradar-v0.3.0-linux-amd64.tar.gz` 和 `SHA256SUMS`。复制到 NAS 空目录，以 v0.3.0 为例执行以下命令。
 
 ```sh
 sha256sum -c SHA256SUMS
-docker load -i caseradar-v0.2.0-linux-amd64.tar.gz
+docker load -i caseradar-v0.3.0-linux-amd64.tar.gz
 mkdir data secrets
 sudo chown 10001:10001 data
 sudo chmod 700 data
-echo "MONITOR_IMAGE=hurttttr/caseradar:v0.2.0" >> .env
+echo "MONITOR_IMAGE=hurttttr/caseradar:v0.3.0" >> .env
 docker compose up -d --pull never
 docker compose ps
 ```
@@ -36,7 +36,7 @@ docker compose ps
 | `data/` | 挂载到 `/data`，保存 SQLite 数据库和临时文件。首次迁移前预留磁盘空间 |
 | `secrets/steamdt_key.txt` | 可选的 SteamDT 密钥，纯文本单行。确保容器用户可读 |
 | `secrets/notify.json` | 参考[通知示例](../deploy/notify.example.json)，凭据另存，详见[渠道配置](M4.md) |
-| `.env` 中的 `MONITOR_IMAGE` | 覆盖 Compose 默认镜像，例如 `MONITOR_IMAGE=hurttttr/caseradar:v0.2.0` |
+| `.env` 中的 `MONITOR_IMAGE` | 覆盖 Compose 默认镜像，例如 `MONITOR_IMAGE=hurttttr/caseradar:v0.3.0` |
 | `POLL_MINUTES` / `STEAMDT_MIN_SECONDS` | 默认轮询间隔 15 分钟，两次请求至少间隔 60 秒。按授权额度调整 |
 
 更改部署环境变量或端口后执行 `docker compose up -d --force-recreate monitor`。避免多个实例共用采集密钥。远程访问时将 HTTPS 反向代理指向宿主机 `127.0.0.1:18760`，不要直接把容器端口暴露到公网。

@@ -10,11 +10,42 @@ let data,
   toast,
   masked = localStorage.mask === "1",
   started;
+const categories = {
+  case: "武器箱",
+  capsule: "胶囊",
+  package: "礼包",
+  terminal: "密封终端",
+  skin: "枪皮",
+};
+const frequencies = {
+  daily: "每日采样",
+  auto: "按周自动调整",
+  fast: "高频采集",
+  local: "仅本地",
+};
+function modeField(current) {
+  return (
+    '<label>采集方式<select name="mode">' +
+    Object.entries(frequencies)
+      .map(
+        ([key, label]) =>
+          '<option value="' +
+          key +
+          '"' +
+          (current === key ? " selected" : "") +
+          ">" +
+          label +
+          "</option>",
+      )
+      .join("") +
+    "</select></label>"
+  );
+}
 const titles = {
   home: "折扣总览",
   market: "行情与核价",
   stock: "库存与记账",
-  report: "信号与账本复盘",
+  report: "账本概览",
   more: "观察池与设置",
 };
 const local = (t) =>
@@ -69,12 +100,15 @@ function show(title, html) {
   if (!$("modal").open) $("modal").showModal();
 }
 function loggedOut() {
+  steamStock = null;
+
   clearTrend();
   generation++;
   $("drawer").close();
   $("body").replaceChildren();
   version++;
   data = null;
+  $("dealNotice").replaceChildren();
   $("modal").close();
   $("app").hidden = true;
   $("welcome").hidden = true;
@@ -271,12 +305,72 @@ function summary() {
     ) +
     "<small>单件估算，数量待核。所有交易由本人确认。</small>";
 }
+
+function dealLine(a) {
+  const b = a.snapshot.best;
+  const label = esc(b.platform) + " · " + esc(b.ratio) + " 折";
+  const expired = b.expires < current();
+  return row(
+    "<b>" +
+      esc(a.name) +
+      "</b> · " +
+      label +
+      "<small>" +
+      local(a.at) +
+      " · 买入 " +
+      money(b.cost) +
+      " · 估计净到 " +
+      money(b.net) +
+      (expired ? " · 报价已过期" : "") +
+      "</small>",
+    b.url ? link("去 " + esc(b.platform) + " 核价", b.url) : "",
+  );
+}
+let lastDeal = 0;
+function showDeals(src) {
+  const deals = src.alerts.filter((a) => a.snapshot.source === "steam-direct");
+  const box = $("dealNotice");
+  box.hidden = !deals.length;
+  if (!deals.length) return;
+  const latest = deals[0];
+  const newDeal = lastDeal !== latest.id;
+  if (
+    newDeal &&
+    latest.snapshot.best.expires >= current() &&
+    current() - latest.at < 120
+  ) {
+    message(
+      "低于七折 · " +
+        latest.name +
+        " · " +
+        latest.snapshot.best.platform +
+        " " +
+        latest.snapshot.best.ratio +
+        " 折",
+    );
+  }
+  lastDeal = latest.id;
+  const open = box.querySelector("details")?.open;
+  box.innerHTML =
+    '<b class="good">低于七折 · 站内提醒</b>' +
+    dealLine(latest) +
+    (deals.length > 1
+      ? "<details" +
+        (open ? " open" : "") +
+        "><summary>查看前 " +
+        (deals.length - 1) +
+        " 条提醒</summary>" +
+        deals.slice(1).map(dealLine).join("") +
+        "</details>"
+      : "");
+}
 function render() {
   $("heading").textContent = titles[view];
   $("hide").textContent = masked ? "显示金额" : "隐藏金额";
   $("stamp").textContent =
     sourceLabel() + " · 快照 " + local(data.now) + " · 上海时间";
   const src = data.source;
+  showDeals(src);
   if (src.configured && (src.paused || src.failures >= 3)) {
     $("notice").hidden = false;
     $("notice").textContent =
@@ -310,7 +404,30 @@ function render() {
   $("pick").hidden = !chosen;
   draw();
 }
+
+let steamStock = null;
 function quotes() {
+  const fx = data.market?.fx;
+  const active = data.items.filter(
+    (i) => i.enabled && data.source.active.includes(i.name),
+  );
+  const count = active.filter((i) => i.direct?.cny).length;
+  $("steamProgress").textContent =
+    "Steam 自动查询 · 高频约 5 分钟，低频每日 · 有效求购 " +
+    count +
+    " / " +
+    active.length +
+    (fx?.micros && current() - fx.at < 900
+      ? " · 1 美元 ≈ " +
+        (fx.micros / 1000000).toFixed(4) +
+        " 元（" +
+        fx.source +
+        " " +
+        (fx.date || local(fx.at).slice(11)) +
+        "）"
+      : " · 暂无可用汇率") +
+    (data.market?.message ? " · " + data.market.message : "");
+
   const platform = $("platform").value,
     category = $("category").value,
     q = $("search").value.trim().toLowerCase();
@@ -322,77 +439,83 @@ function quotes() {
       (!platform ||
         [...i.quotes, ...observations(i)].some((x) => x.platform === platform)),
   );
+  if ($("ranking").value === "volume")
+    rows.sort((a, b) => (b.i.volume ?? -1) - (a.i.volume ?? -1));
   page = Math.min(page, Math.max(0, Math.ceil(rows.length / 50) - 1));
   $("quotes").innerHTML =
     rows
       .slice(page * 50, page * 50 + 50)
       .map(({ i, b }) => {
         const s = i.quotes.find((x) => x.platform === "STEAM");
-        const obs = observations(i),
-          raw = obs.length > 0 && !i.quotes.length;
+        const obs = observations(i);
         const price = (p) => {
-          const source = obs.find((o) => o.platform === p);
-          if (raw && source)
-            return (
-              "<div><small>" +
-              p +
-              " · 原始在售</small>" +
-              rawPrice(source.ask) +
-              "<small>" +
-              ageLabel(source) +
-              "</small></div>"
-            );
-          const x = i.quotes.find((x) => x.platform === p);
+          const quote = i.quotes.find((x) => x.platform === p);
+          const raw = obs.find((x) => x.platform === p);
+          const choice = i.choices.find(
+            (x) => x.platform === p && x.expires >= current(),
+          );
+          const at = quote?.at ?? raw?.at;
+          const ask =
+            quote?.ask ?? (raw?.ask ? Math.round(Number(raw.ask) * 100) : null);
+          const best = b?.platform === p;
           return (
             '<div class="' +
-            (b?.platform === p ? "good" : "") +
+            (best ? "good" : "") +
             '"><small>' +
-            p +
-            (b?.platform === p ? " · 最优" : "") +
+            (i.links?.[p] ? link(p, i.links[p]) : p) +
+            (best ? " · 最低" : "") +
             "</small>" +
-            money(x?.ask != null && x.fee != null ? x.ask + x.fee : null) +
+            money(
+              choice?.cost ?? (ask == null ? null : ask + (quote?.fee ?? 0)),
+            ) +
             "<small>" +
-            (x
-              ? (current() - x.at > 1800 ? "过期 " : "") + local(x.at).slice(5)
-              : "无报价") +
+            (choice
+              ? (choice.hit ? "✓ " : "") + choice.ratio + " 折"
+              : !ask
+                ? "暂无报价"
+                : !at || current() - at > 1800
+                  ? "已过期"
+                  : d && Math.abs(d.at - at) > 900
+                    ? "不同步 · " + ageLabel({ at })
+                    : quote && quote.fee == null
+                      ? "买费未设置"
+                      : ageLabel({ at })) +
             "</small></div>"
           );
         };
+        const d = i.direct;
+        const bid = d ? d.cny : s?.bid;
+        const net = d ? d.net : (i.net ?? s?.net);
         return (
           '<div class="entry"><b>' +
           name(i.id) +
           "<small>" +
-          (i.category === "case" ? "武器箱" : "胶囊") +
+          categories[i.category] +
           " · 目标 " +
           (i.target / 1000).toFixed(2) +
-          " 折</small><small>" +
-          (raw
-            ? "SteamDT · 单位待核"
-            : i.quotes.length
-              ? i.source
-              : "等待采样") +
+          ' 折</small><small title="' +
+          esc(local(i.volumeAt)) +
+          '">Steam 24h 成交 ' +
+          (i.volume == null ? "—" : i.volume.toLocaleString("zh-CN") + " 件") +
           "</small></b>" +
           price("BUFF") +
           price("UU") +
-          (raw
-            ? "<div><small>Steam 原始求购</small>" +
-              rawPrice(obs.find((x) => x.platform === "STEAM")?.bid)
-            : "<div><small>求购 / 净到</small>" +
-              money(s?.bid) +
-              " / " +
-              money(i.net ?? s?.net)) +
-          '</div><div class="' +
-          (b?.hit ? "good" : "warn") +
-          '">' +
-          (b
-            ? "<b>" +
-              b.ratio +
-              " 折</b><small>" +
-              (b.hit ? "✓ 达标" : "未达标") +
-              (i.wide ? " · 价差较大" : "") +
-              "</small>"
-            : esc(raw ? problems(obs) : i.reason || "报价过期或不可用")) +
-          "</div>" +
+          price("C5") +
+          "<div><small>Steam 求购 / 净到</small>" +
+          (d && d.bid == null ? "暂无买单" : money(bid) + " / " + money(net)) +
+          "<small>" +
+          (d
+            ? (d.currency === "CNY"
+                ? "人民币直查"
+                : d.cny
+                  ? "折算估值"
+                  : "无法折算") +
+              " · " +
+              local(d.at).slice(11)
+            : s
+              ? esc(i.source)
+              : "等待自动更新") +
+          "</small></div>" +
           btn("核价", "detail", i.id) +
           "</div>"
         );
@@ -410,7 +533,7 @@ function quotes() {
         ((page + 1) * 50 < rows.length ? btn("下一页", "next") : "")
       : "";
 }
-for (const k of ["search", "hit", "category", "platform"])
+for (const k of ["search", "hit", "category", "platform", "ranking"])
   $(k).oninput = () => {
     page = 0;
     quotes();
@@ -420,6 +543,7 @@ $("pick").onchange = () => {
   draw();
 };
 $("days").onchange = draw;
+$("seriesMode").onchange = draw;
 const states = {
   listed: "已挂售",
   cancelled: "已撤单",
@@ -432,6 +556,77 @@ function steam(n) {
   url.searchParams.set("contextid", "2");
   url.searchParams.append("items[]", n);
   return url.href.replaceAll("+", "%20");
+}
+
+async function syncInventory() {
+  const id = data.steamId,
+    session = data.csrf;
+  steamStock = null;
+  if (view === "stock") stock();
+  const status = $("steamStatus");
+  if (status) status.textContent = "正在读取 CS2 库存…";
+  try {
+    const result = await api("steam/inventory", {});
+    if (data?.csrf !== session || result.id !== id || data.steamId !== id)
+      return;
+    steamStock = result;
+    if (view === "stock") stock();
+  } catch (e) {
+    if (status) status.textContent = e.message;
+    throw e;
+  }
+}
+function steamPanel() {
+  const id = data.steamId;
+  const start = '<section class="card"><div class="row"><h2>Steam 库存</h2>';
+  if (!id)
+    return (
+      start +
+      btn("登录 Steam", "steamLogin", "", "primary") +
+      "</div><p>在 Steam 官网登录后读取公开的 CS2 库存。只在本次面板会话中关联，不会改动账本。</p></section>"
+    );
+  let html =
+    start +
+    '<div class="actions">' +
+    btn("刷新库存", "steamSync") +
+    btn("解除关联", "steamUnlink") +
+    "</div></div><small>Steam ID " +
+    esc(id) +
+    " · " +
+    link("库存隐私设置", "https://steamcommunity.com/my/edit/settings") +
+    '</small><p id="steamStatus">仅同步公开库存。上架时需在 Steam 确认价格和数量。</p>';
+  if (steamStock?.id === id) {
+    const rows = steamStock.items;
+    html +=
+      "<b>共 " +
+      total(rows, "qty") +
+      " 件 · 可上架 " +
+      total(rows, "sellable") +
+      " 件</b><small>同步于 " +
+      local(steamStock.at) +
+      "</small>";
+    const inventory =
+      "https://steamcommunity.com/profiles/" + id + "/inventory/#730";
+    for (const x of rows)
+      html += row(
+        esc(x.name) +
+          "<small>持有 " +
+          x.qty +
+          " 件 · 可上架 " +
+          x.sellable +
+          " 件</small>",
+        x.sellable
+          ? link(
+              x.commodity ? "去上架" : "去库存选择",
+              x.commodity
+                ? steam(x.name)
+                : inventory +
+                    (x.asset ? "_2_" + encodeURIComponent(x.asset) : ""),
+            )
+          : "暂不可售",
+      );
+  }
+  return html + "</section>";
 }
 function stock() {
   let html =
@@ -542,7 +737,11 @@ function stock() {
       .join("");
   }
   $("stock").innerHTML =
-    html + (data.lots.length ? "" : "<p>暂无买入批次</p>") + "</div>";
+    steamPanel() +
+    "<h2>手动账本</h2>" +
+    html +
+    (data.lots.length ? "" : "<p>暂无买入批次</p>") +
+    "</div>";
 }
 function report() {
   if (view !== "report") return;
@@ -596,13 +795,33 @@ function report() {
     }
     html += (rows.length ? "" : "<p>暂无记录</p>") + "</div>";
   }
+  const ready = ls.reduce((sum, l) => sum + due(l), 0);
+  const overview =
+    '<section class="card"><h2>我的账本 · 全部记录</h2>' +
+    (ls.length
+      ? row("买入共花了", money(total(ls, "cost"))) +
+        row("Steam 钱包已到账", money(total(ls, "net"))) +
+        row("已卖出，等待到账", money(total(ls, "pending"))) +
+        row("还没卖出", total(ls, "left") + " 件") +
+        "<p>" +
+        (n
+          ? "已结清 " +
+            n +
+            " 批，平均 " +
+            ratio(closed) +
+            "。折扣越低，换到同样的钱包余额花费越少。"
+          : "有一批全部卖完并到账后，就能看到实际折扣。") +
+        "</p>" +
+        btn(ready ? "核对 " + ready + " 件可上架物品" : "查看库存", "stock")
+      : "<p>还没有买入记录。登记后，这里会显示花费、到账和剩余数量。</p>" +
+        btn("登记买入", "buy", "", "primary")) +
+    "</section>";
   $("report").innerHTML =
+    overview +
+    '<details class="reportDetails"><summary>查看趋势、七折记录和月度明细</summary><section id="analytics" class="card"></section>' +
     '<section class="card"><div class="row"><h2>七折观察</h2><select id="period" aria-label="复盘区间"><option value="first">首期 30 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option></select></div><div id="reviewBody"></div></section><h2>实际账本 · 全部历史</h2>' +
-    html;
-  $("report").insertAdjacentHTML(
-    "afterbegin",
-    '<section id="analytics" class="card"></section>',
-  );
+    html +
+    "</details>";
   analysisForm();
   $("period").value = reportPeriod;
   $("period").onchange = (e) => {
@@ -623,15 +842,19 @@ function more() {
     btn("查看行情源", "source") +
     btn("补录 Steam 净额", "fee") +
     btn("通知与渠道", "notifications") +
-    '</div><h2>观察池</h2><input type="search" id="watchSearch" placeholder="搜索商品名或品类" aria-label="搜索观察池"><div id="watches">' +
+    "</div><h2>观察池</h2>" +
+    btn("添加商品", "addWatch") +
+    '<input type="search" id="watchSearch" placeholder="搜索商品名或品类" aria-label="搜索观察池"><div id="watches">' +
     data.items
       .map((i) =>
         row(
           name(i.id) +
             "<small>" +
-            (i.category === "case" ? "武器箱" : "胶囊") +
+            categories[i.category] +
             " · " +
-            (i.enabled ? "观察中" : "已暂停") +
+            (i.enabled
+              ? (i.adaptive ? "自动 · " : "") + frequencies[i.mode]
+              : "已暂停") +
             " · " +
             (i.target / 1000).toFixed(2) +
             " 折</small>",
@@ -723,7 +946,7 @@ function purchase(signal = null) {
         "platform",
         signal
           ? option(signal.snapshot.best.platform, signal.snapshot.best.platform)
-          : "<option>BUFF</option><option>UU</option>",
+          : "<option>BUFF</option><option>UU</option><option>C5</option>",
       ) +
       input("买入件数", "qty", 1, "number", 'required min="1"') +
       moneyInput("实付总成本", "cost") +
@@ -875,7 +1098,23 @@ function detail(i) {
       link("挂刀网核价", "https://www.hangknife.com/#/") +
       btn("复制名称", "copy", i.id) +
       btn("查看趋势", "chart") +
+      Object.entries(i.links || {})
+        .map(([p, url]) => link("去 " + esc(p) + " 购买", url))
+        .join(" ") +
       "</div>" +
+      (i.direct?.net
+        ? "<p>Steam 最高求购 " +
+          (masked
+            ? "••••"
+            : i.direct.currency + " " + (i.direct.bid / 100).toFixed(2)) +
+          " · 人民币 " +
+          money(i.direct.cny) +
+          " · 预计扣费 " +
+          money(i.direct.cny - i.direct.net) +
+          " · 净到 " +
+          money(i.direct.net) +
+          "</p>"
+        : "") +
       i.quotes
         .map((q) =>
           row(
@@ -1020,6 +1259,18 @@ document.addEventListener("click", async (e) => {
     i = item(id);
   try {
     switch (b.dataset.act) {
+      case "steamLogin":
+        location.assign(await api("steam/login", {}));
+        break;
+      case "steamSync":
+        await syncInventory();
+        break;
+      case "steamUnlink":
+        await api("steam/unlink", {});
+        data.steamId = null;
+        steamStock = null;
+        stock();
+        break;
       case "hits":
       case "best":
         $("hit").checked = b.dataset.act === "hits";
@@ -1094,16 +1345,40 @@ document.addEventListener("click", async (e) => {
         $("trend").scrollIntoView();
         $("days").focus();
         break;
+      case "addWatch":
+        form(
+          "添加商品",
+          input(
+            "Steam 市场英文全名（枪皮需包含磨损）",
+            "name",
+            "",
+            "text",
+            "required maxlength=512",
+          ) +
+            '<label>品类<select name="category">' +
+            Object.entries(categories)
+              .map(
+                ([key, label]) =>
+                  '<option value="' + key + '">' + label + "</option>",
+              )
+              .join("") +
+            "</select></label>" +
+            modeField("daily"),
+          "加入观察池",
+          (v) => api("watchlist", v, "PUT"),
+        );
+        break;
       case "watch":
         form(
           i.name,
-          input(
-            "目标折数",
-            "target",
-            i.target / 1000,
-            "number",
-            'required min="0.01" max="10" step="0.01"',
-          ) +
+          modeField(i.adaptive ? "auto" : i.mode) +
+            input(
+              "目标折数",
+              "target",
+              i.target / 1000,
+              "number",
+              'required min="0.01" max="10" step="0.01"',
+            ) +
             '<label class="check"><input type="checkbox" name="enabled" ' +
             (i.enabled ? "checked" : "") +
             ">启用观察</label>",
@@ -1114,6 +1389,7 @@ document.addEventListener("click", async (e) => {
               {
                 item: id,
                 target: Math.round(+v.target * 1000),
+                mode: v.mode,
                 enabled: !!v.enabled,
               },
               "PUT",
@@ -1192,7 +1468,7 @@ setInterval(() => {
 function sourceLabel() {
   if (offline) return "监控状态未知";
   const s = data.source;
-  if (!s.configured) return "未接入实时行情";
+  if (!s.configured) return "Steam 自动查询 · 未接入 SteamDT";
   if (!s.active.length) return "SteamDT · 观察已暂停";
   if (s.paused) return "SteamDT · 采集暂停";
   if (s.failures) return "SteamDT · 采集异常";
@@ -1238,7 +1514,7 @@ function problems(qs) {
 function observationDetails(i) {
   const qs = observations(i);
   if (!qs.length) return "";
-  const rows = ["BUFF", "UU", "STEAM"]
+  const rows = ["BUFF", "UU", "C5", "STEAM"]
     .map((p) => {
       const q = qs.find((x) => x.platform === p);
       return row(
@@ -1266,7 +1542,11 @@ function observationDetails(i) {
     "<p>原始数值不代表人民币净到。零价按缺失处理。</p>" +
     rows +
     '<p class="warn">' +
-    (i.source === "SteamDT" && !i.reason ? "已匹配核费" : problems(qs)) +
+    (i.direct?.net
+      ? "已使用 Steam 直查求购估算净到"
+      : i.source === "SteamDT" && !i.reason
+        ? "已匹配核费"
+        : problems(qs)) +
     "</p>"
   );
 }
@@ -1308,7 +1588,7 @@ function showSource() {
     d.expected +
     " 个商品样本 · 可净算 " +
     d.priced +
-    " 个</p><p>按已完成的采样统计，含手动采集。首轮仅验证千瓦武器箱与巴黎传奇组胶囊。</p>";
+    " 个</p><p>按已完成的采样统计，含手动采集。此处仅统计 SteamDT 原始采样，另行直查的 Steam 报价不计入。</p>";
   if (s.day.ok)
     html +=
       "<p>成功轮次缺失统计 · Steam 求购 " +
@@ -1325,7 +1605,7 @@ function showSource() {
       " MiB</p>";
   if (s.active.length)
     html += "<p>正在采样 · " + s.active.map(esc).join("、") + "</p>";
-  else html += "<p>两个验证商品均已暂停。</p>";
+  else html += "<p>所有观察商品均已暂停。</p>";
   for (const i of data.items.filter((i) => observations(i).length))
     html +=
       "<details open><summary>" +
@@ -1356,15 +1636,17 @@ function showSource() {
     "<h2>站内提醒</h2>" +
     (s.alerts
       .map((a) =>
-        row(
-          esc(a.name) + "<small>" + local(a.at) + "</small>",
-          esc(a.snapshot.best.platform) +
-            " · " +
-            esc(a.snapshot.best.ratio) +
-            " 折",
-        ),
+        a.snapshot.source === "steam-direct"
+          ? dealLine(a)
+          : row(
+              esc(a.name) + "<small>" + local(a.at) + "</small>",
+              esc(a.snapshot.best.platform) +
+                " · " +
+                esc(a.snapshot.best.ratio) +
+                " 折",
+            ),
       )
-      .join("") || "<p>暂无连续两轮核实达标的报价</p>");
+      .join("") || "<p>暂无达标提醒</p>");
   show("SteamDT 行情源", html);
 }
 let checking = false;
@@ -1379,7 +1661,30 @@ async function checkUpdate() {
     return;
   checking = true;
   try {
+    if (!data.onboarding && ["market", "home"].includes(view)) {
+      const g = generation;
+      const snapshot = await api("dashboard");
+      if (
+        snapshot &&
+        g === generation &&
+        !$("modal").open &&
+        !$("drawer").open &&
+        ["market", "home"].includes(view)
+      ) {
+        if (data.revision !== snapshot.revision) clearTrend();
+        data = snapshot;
+        started = Date.now();
+        offline = false;
+        $("notice").hidden = true;
+        render();
+      }
+      return;
+    }
     const revision = await api("revision");
+    if (data && revision !== data.revision) {
+      const source = await api("sources");
+      if (data) showDeals(source);
+    }
     if (!data || document.hidden) return;
     if (!offline && revision !== data.revision) {
       $("notice").hidden = false;
@@ -1391,7 +1696,7 @@ async function checkUpdate() {
     checking = false;
   }
 }
-setInterval(checkUpdate, 30000);
+setInterval(checkUpdate, 15000);
 document.addEventListener("visibilitychange", checkUpdate);
 
 let reportPeriod = "first",
@@ -2018,7 +2323,10 @@ function analysisForm() {
       "category",
       option("", "全部品类") +
         option("case", "武器箱") +
-        option("capsule", "胶囊"),
+        option("capsule", "胶囊") +
+        option("package", "礼包") +
+        option("terminal", "密封终端") +
+        option("skin", "枪皮"),
     ) +
     select(
       "商品",
@@ -2341,8 +2649,8 @@ async function sourcePreferences() {
         'required min="60" max="86400"',
       ) +
       "<small>实际周期取两者中的较长时间。接口限流期间仍需等待。</small>" +
-      "<h3>单件买入手续费</h3><small>留空表示未核实，该平台不参与自动折扣计算。无手续费请填 0。</small>" +
-      ["BUFF", "悠悠有品"]
+      "<h3>单件买入手续费</h3><small>普通买入默认额外费用为 0 分，不计卖家、充值和提现费用。如有支付渠道加价，请填单件实际费用。留空不参与折扣计算。</small>" +
+      ["BUFF", "悠悠有品", "C5"]
         .map((label, i) =>
           input(
             label + "（分）",
@@ -2354,8 +2662,8 @@ async function sourcePreferences() {
         )
         .join("") +
       '<label class="check"><input name="verified" type="checkbox"' +
-      (s.fees.some((f) => f != null) ? " checked" : "") +
-      ">已核实人民币买价及所填手续费</label>" +
+      (s.verified ? " checked" : "") +
+      ">已核实人民币买价和买费（自定义非零买费时勾选）</label>" +
       '<button type="button" id="resetSource">恢复文件和环境变量设置</button>',
     "保存采集设置",
     (v) =>
@@ -2366,7 +2674,7 @@ async function sourcePreferences() {
           automatic: !!v.automatic,
           minutes: +v.minutes,
           floor: +v.floor,
-          fees: [v.fee0, v.fee1].map((x) => (x === "" ? null : +x)),
+          fees: [v.fee0, v.fee1, v.fee2].map((x) => (x === "" ? null : +x)),
           verified: !!v.verified,
         },
         "PUT",
@@ -2631,6 +2939,8 @@ function welcome(step, settings) {
 
 async function boot() {
   try {
+    const callback = new URLSearchParams(location.search);
+    if (callback.has("steam_state")) history.replaceState(null, "", "/");
     const { lan, setup } = await api("access");
     if (remoteHttp) {
       const warning = $("accessWarning");
@@ -2646,7 +2956,21 @@ async function boot() {
       }
     }
     if (setup) welcome("admin");
-    else await refresh();
+    else {
+      await refresh();
+      if (callback.has("steam_state") && data) {
+        go("stock");
+        try {
+          data.steamId = await api(
+            "steam/verify",
+            Object.fromEntries(callback),
+          );
+          await syncInventory();
+        } catch (e) {
+          message(e.message);
+        }
+      }
+    }
   } catch (e) {
     $("login").hidden = false;
     message("无法读取初始化状态，请刷新重试。" + e.message);

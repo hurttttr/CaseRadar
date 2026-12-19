@@ -38,7 +38,14 @@ pub fn record(db: &Connection, v: &Value, now: i64) -> Result<Value> {
         "请核实人民币、买方支付与卖方单件净到"
     );
     let (name,target):(String,i64)=db.query_row("SELECT market_hash_name,coalesce(target,7000) FROM items LEFT JOIN watch ON item=id WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("商品无效")?;
-    ensure!(steamdt::ITEMS.iter().any(|x| x.0 == name), "仅支持验证商品");
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tracking WHERE item=?)",
+            [id],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "仅支持验证商品"
+    );
     let buy = ledger::amount(v, "buyAt")?;
     let steam = ledger::amount(v, "steamAt")?;
     ensure!(

@@ -10,6 +10,7 @@ services:
       - "${MONITOR_HOST:-127.0.0.1}:18760:8080"
     environment:
       LAN_HTTP: "${LAN_HTTP:-0}"
+      STEAM_PROXY: "${STEAM_PROXY:-}"
       TZ: Asia/Shanghai
       NOTIFY_CONFIG_FILE: /run/secrets/notify.json
       BARK_URL_FILE: /run/secrets/bark_url.txt

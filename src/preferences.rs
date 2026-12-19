@@ -36,13 +36,27 @@ pub fn source(db: &Connection) -> Result<Source> {
             "采集周期应为 1 至 1440 分钟，最小间隔应为 60 至 86400 秒"
         );
         src.interval = (minutes * 60).max(src.floor);
-        src.fees = serde_json::from_value(v["fees"].clone())?;
+        src.verified = v["verified"] == true;
+        let mut fees: Vec<Option<i64>> = serde_json::from_value(v["fees"].clone())?;
+        if fees.len() == 2 {
+            // Legacy panels shipped with two unset fee fields.
+            if fees == [None, None] {
+                src.verified = false;
+                fees.fill(Some(0));
+            }
+            fees.push(Some(0));
+        }
+        src.fees = fees
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("需配置三个平台的买入费用"))?;
         ensure!(
             src.fees.iter().flatten().all(|f| (0..=100000).contains(f)),
             "手续费应为 0 至 100000 分"
         );
         ensure!(
-            src.fees == [None, None] || v["verified"] == true,
+            src.fees.iter().all(|v| v.is_none_or(|n| n == 0))
+                || v["verified"] == true
+                || src.fees == crate::monitor::rules(),
             "请先确认人民币报价和手续费"
         );
     }
@@ -52,7 +66,7 @@ pub fn summary(db: &Connection, src: &Source) -> Result<Value> {
     let v = read(db, "web_source")?.unwrap_or_default();
     Ok(
         json!({"automatic":src.automatic,"webKey":v["key"].is_string(),"configured":src.configured(),
-        "minutes":v["minutes"].as_i64().unwrap_or((src.interval+59)/60),"floor":src.floor,"fees":src.fees,
+        "minutes":v["minutes"].as_i64().unwrap_or((src.interval+59)/60),"floor":src.floor,"fees":src.fees,"verified":src.verified,
         "channels":rows(db)?.iter().map(|c|json!({"id":c["id"],"kind":c["kind"]})).collect::<Vec<_>>() }),
     )
 }
@@ -74,7 +88,7 @@ pub fn save(db: &mut Connection, previous: &Source, mut v: Value, now: i64) -> R
             "引导进度已变化，请刷新"
         );
         let defaults = summary(&tx, previous)?;
-        v = json!({"key":v["key"],"automatic":v["automatic"],"minutes":v["minutes"],"floor":defaults["floor"],"fees":previous.fees,"verified":true});
+        v = json!({"key":v["key"],"automatic":v["automatic"],"minutes":v["minutes"],"floor":defaults["floor"],"fees":previous.fees,"verified":previous.verified});
         ensure!(
             v["automatic"].is_boolean() && v["key"].is_string(),
             "请确认采集设置"
@@ -98,7 +112,7 @@ pub fn save(db: &mut Connection, previous: &Source, mut v: Value, now: i64) -> R
         write(&tx, "web_source", &v)?;
     }
     let src = source(&tx)?;
-    if src.fees != previous.fees || !src.configured() {
+    if src.fees != previous.fees || src.verified != previous.verified || !src.configured() {
         tx.execute("DELETE FROM live_items", [])?;
         tx.execute("DELETE FROM streaks", [])?;
     }
@@ -167,7 +181,7 @@ mod tests {
         let saved = save(&mut db, &initial, v.clone(), 1800000000)?;
         assert!(saved.configured() && !saved.automatic);
         assert_eq!(saved.interval, 180);
-        assert_eq!(source(&db)?.fees, [Some(0), None]);
+        assert_eq!(source(&db)?.fees, [Some(0), None, Some(0)]);
         v["key"] = json!("");
         v["minutes"] = json!(4);
         let changed = save(&mut db, &saved, v.clone(), 1800000001)?;
@@ -175,6 +189,7 @@ mod tests {
         let public = summary(&db, &changed)?;
         assert_eq!(public["webKey"], true);
         assert!(!public.to_string().contains("private-test-token"));
+        v["fees"] = json!([1, null, 0]);
         v["verified"] = json!(false);
         assert!(save(&mut db, &changed, v.clone(), 1800000002).is_err());
         v["verified"] = json!(true);

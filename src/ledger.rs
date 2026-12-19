@@ -29,7 +29,7 @@ pub fn record(db: &mut Connection, op: &str, id: i64, v: &Value, now: i64) -> Re
         "buy" => {
             let item = num(v, "item")?;
             let platform = v["platform"].as_str().unwrap_or("");
-            ensure!(matches!(platform, "BUFF" | "UU"), "请选择买入平台");
+            ensure!(matches!(platform, "BUFF" | "UU" | "C5"), "请选择买入平台");
             let qty = amount(v, "qty")?;
             let cost = amount(v, "cost")?;
             let received = num(v, "received")?;

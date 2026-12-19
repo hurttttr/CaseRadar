@@ -5,16 +5,51 @@ use std::{
     env, fs,
     time::{Duration, SystemTime},
 };
-pub const ITEMS: [(&str, &str); 2] = [
+pub const ITEMS: [(&str, &str); 36] = [
     ("Kilowatt Case", "case"),
     ("Paris 2023 Legends Sticker Capsule", "capsule"),
+    ("Revolution Case", "case"),
+    ("Recoil Case", "case"),
+    ("Dreams & Nightmares Case", "case"),
+    ("Snakebite Case", "case"),
+    ("Fracture Case", "case"),
+    ("Prisma 2 Case", "case"),
+    ("Prisma Case", "case"),
+    ("Clutch Case", "case"),
+    ("Danger Zone Case", "case"),
+    ("Horizon Case", "case"),
+    ("CS20 Case", "case"),
+    ("Gamma 2 Case", "case"),
+    ("Spectrum 2 Case", "case"),
+    ("Gallery Case", "case"),
+    ("Paris 2023 Challengers Sticker Capsule", "capsule"),
+    ("Paris 2023 Contenders Sticker Capsule", "capsule"),
+    ("Antwerp 2022 Legends Sticker Capsule", "capsule"),
+    ("Stockholm 2021 Legends Sticker Capsule", "capsule"),
+    ("Fever Case", "case"),
+    ("Budapest 2025 Contenders Sticker Capsule", "capsule"),
+    ("Chroma 3 Case", "case"),
+    ("Gamma Case", "case"),
+    ("Budapest 2025 Legends Sticker Capsule", "capsule"),
+    ("Operation Breakout Weapon Case", "case"),
+    ("Chroma 2 Case", "case"),
+    ("Spectrum Case", "case"),
+    ("Revolver Case", "case"),
+    ("Austin 2025 Legends Sticker Capsule", "capsule"),
+    ("Budapest 2025 Challengers Sticker Capsule", "capsule"),
+    ("Shadow Case", "case"),
+    ("Glove Case", "case"),
+    ("Operation Phoenix Weapon Case", "case"),
+    ("Paris 2023 Contenders Autograph Capsule", "capsule"),
+    ("Falchion Case", "case"),
 ];
 pub const URL: &str = "https://open.steamdt.com/open/cs2/v1/price/batch";
 
 #[derive(Clone)]
 pub struct Source {
     pub automatic: bool,
-    pub fees: [Option<i64>; 2],
+    pub verified: bool,
+    pub fees: [Option<i64>; 3],
     client: Client,
     key: Option<header::HeaderValue>,
     pub interval: i64,
@@ -105,7 +140,12 @@ fn parse(v: Value, names: &[String]) -> Outcome {
         else {
             continue;
         };
-        for (raw, platform) in [("BUFF", "BUFF"), ("YOUPIN", "UU"), ("STEAM", "STEAM")] {
+        for (raw, platform) in [
+            ("BUFF", "BUFF"),
+            ("YOUPIN", "UU"),
+            ("STEAM", "STEAM"),
+            ("C5", "C5"),
+        ] {
             let mut matches = list.iter().filter(|p| p["platform"] == raw);
             let Some(q) = matches.next() else { continue };
             if matches.next().is_some() {
@@ -186,6 +226,7 @@ impl Source {
         let floor = config("STEAMDT_MIN_SECONDS", 60).clamp(60, 86400);
         Ok(Self {
             automatic: true,
+            verified: env::var("STEAMDT_VERIFIED_CNY").as_deref() == Ok("1"),
             fees: crate::monitor::rules(),
             key,
             client,
@@ -266,7 +307,8 @@ pub fn fake() -> Source {
         client: Client::new(),
         key: Some(header::HeaderValue::from_static("test")),
         automatic: true,
-        fees: [None, None],
+        verified: false,
+        fees: [None; 3],
         floor: 60,
         interval: 900,
     }
@@ -285,7 +327,8 @@ mod tests {
         let Outcome::Data(rows) = parse(data, &names) else {
             panic!()
         };
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["platform"], "C5");
         assert_eq!(rows[0]["platform"], "UU");
         assert_eq!(rows[0]["at"], 1797576949);
         assert_eq!(fen(&rows[0]["ask"]), Some(44));

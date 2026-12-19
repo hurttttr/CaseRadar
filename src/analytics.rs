@@ -145,6 +145,10 @@ pub fn archive(db: &mut Connection, now: i64) -> Result<bool> {
         tx.commit()?;
         return Ok(true);
     }
+    if tx.execute("DELETE FROM market_samples WHERE (item,at) IN (SELECT item,at FROM market_samples WHERE at<? LIMIT 1000)",[now-366*DAY])?==1000{
+        tx.commit()?;
+        return Ok(true)
+    }
     review::settle(&tx, now)?;
     if let Some(mark) = checkpoint {
         let cutoff = (mark + DAY).min(today - 90 * DAY);

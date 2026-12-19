@@ -9,16 +9,109 @@ use serde_json::{Value, json};
 use std::env;
 
 pub fn setup(db: &Connection) -> Result<()> {
-    for (name, category) in ITEMS {
-        db.execute(
-            "INSERT OR IGNORE INTO items(market_hash_name,category) VALUES (?,?)",
-            [name, category],
-        )?;
+    let transaction = if db.is_autocommit() {
+        Some(db.unchecked_transaction()?)
+    } else {
+        None
+    };
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM service_state WHERE key='tracking_v9')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        for (name, category) in ITEMS {
+            db.execute("INSERT INTO items(market_hash_name,category) VALUES (?,?) ON CONFLICT(market_hash_name) DO NOTHING",[name,category])?;
+            db.execute("INSERT OR IGNORE INTO tracking_events SELECT id,0,'fast' FROM items WHERE market_hash_name=? AND NOT EXISTS(SELECT 1 FROM tracking_events WHERE item=items.id)",[name])?;
+            db.execute("INSERT OR IGNORE INTO tracking(item,mode,last_run) SELECT id,'fast',(SELECT max(id) FROM poll_runs WHERE result='采集成功') FROM items WHERE market_hash_name=?",[name])?;
+        }
+        db.execute("INSERT INTO service_state VALUES('tracking_v9','1')", [])?;
     }
+    if let Some(tx) = transaction {
+        tx.commit()?;
+    }
+    // On watchlist expansion, collect the new items after the existing provider cooldown.
+    db.execute("UPDATE poll_control SET next_at=min(next_at,allowed_at) WHERE failures=0 AND paused='' AND (SELECT expected FROM poll_runs ORDER BY id DESC LIMIT 1)<(SELECT count(*) FROM items LEFT JOIN watch ON item=id WHERE coalesce(enabled,1)=1) AND NOT EXISTS(SELECT 1 FROM service_state WHERE key='market_v8')",[])?;
+    db.execute(
+        "INSERT OR IGNORE INTO service_state VALUES('market_v8','1')",
+        [],
+    )?;
     db.execute(
         "UPDATE poll_runs SET result='服务中断',finished=started WHERE finished IS NULL",
         [],
     )?;
+    Ok(())
+}
+
+// Shanghai civil days. Unix day zero was a Thursday.
+pub fn rebalance(db: &mut Connection, now: i64) -> Result<()> {
+    const DAY: i64 = 86400;
+    let today = (now + 28800) / DAY;
+    let monday = today - (today + 3).rem_euclid(7);
+    let tx = db.transaction()?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM service_state WHERE (key='tracking_week' AND cast(value AS INTEGER)>=?) OR (key='low_space' AND value='yes'))",[monday],|r|r.get::<_,bool>(0))? {
+        return Ok(())
+    }
+    let active=tx.prepare("SELECT t.item,t.mode,t.adaptive FROM tracking t LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1")?
+      .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut fast = active.iter().filter(|(_, m, _)| m == "fast").count();
+    let mut promote = Vec::new();
+    let mut changes = Vec::new();
+    for (id, mode, adaptive) in active {
+        if !adaptive {
+            continue;
+        }
+        let week = |end: i64| -> Result<Option<(i64, usize)>> {
+            let mut stmt=tx.prepare("SELECT d.sold,EXISTS(SELECT 1 FROM market_samples s WHERE s.item=d.item AND s.at>=d.day*86400-28800 AND s.at<(d.day+1)*86400-28800 AND s.cost IS NOT NULL AND s.net IS NOT NULL) FROM market_days d WHERE d.item=? AND d.day>=? AND d.day<? AND d.sold IS NOT NULL ORDER BY d.sold")?;
+            let rows = stmt
+                .query_map(params![id, end - 7, end], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let n = rows.len();
+            if n < 5 {
+                return Ok(None);
+            }
+            // Twice the median keeps half-unit values exact.
+            Ok(Some((
+                rows[(n - 1) / 2].0 + rows[n / 2].0,
+                rows.iter().filter(|r| r.1).count(),
+            )))
+        };
+        let Some((volume, paired)) = week(monday)? else {
+            continue;
+        };
+        if mode == "daily" && volume >= 1500 && paired >= 5 {
+            promote.push((std::cmp::Reverse(volume), id));
+        } else if mode == "fast" && volume < 600 && week(monday - 7)?.is_some_and(|(v, _)| v < 600)
+        {
+            changes.push((id, "daily"));
+            fast -= 1;
+        }
+    }
+    promote.sort_unstable();
+    changes.extend(
+        promote
+            .into_iter()
+            .take(50usize.saturating_sub(fast))
+            .map(|(_, id)| (id, "fast")),
+    );
+    for (id, mode) in changes {
+        tx.execute(
+            "UPDATE tracking SET mode=?,due=0,bid_at=0 WHERE item=?",
+            params![mode, id],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO tracking_events VALUES(?,?,?)",
+            params![id, now, mode],
+        )?;
+        tx.execute("DELETE FROM streaks WHERE item=?", [id])?;
+        tx.execute("UPDATE poll_control SET next_at=min(next_at,allowed_at) WHERE failures=0 AND paused=''",[])?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO service_state VALUES('tracking_week',?)",
+        [monday.to_string()],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -42,15 +135,11 @@ pub fn reserve(db: &mut Connection, now: i64, manual: bool, src: &Source) -> Res
         return Ok(Value::Null);
     }
     ensure!(now >= allowed, "请在 {} 秒后重试", allowed - now);
-    let mut names = vec![];
-    for (name, _) in ITEMS {
-        let enabled:bool=tx.query_row("SELECT COALESCE(enabled,1) FROM items LEFT JOIN watch ON id=item WHERE market_hash_name=?",[name],|r|r.get(0))?;
-        if enabled {
-            names.push(name)
-        }
-    }
+    let batch=tx.prepare("SELECT i.id,i.market_hash_name FROM tracking t JOIN items i ON i.id=t.item LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1 AND (t.due<=?1 OR ?2) ORDER BY t.due,i.id LIMIT 36")?
+        .query_map(params![now,manual],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let names: Vec<_> = batch.iter().map(|(_, n)| n).collect();
     if names.is_empty() {
-        ensure!(!manual, "验证商品已全部暂停");
+        ensure!(!manual, "没有启用自动采集的商品");
         return Ok(Value::Null);
     }
     tx.execute(
@@ -62,20 +151,16 @@ pub fn reserve(db: &mut Connection, now: i64, manual: bool, src: &Source) -> Res
         params![now, names.len(), manual],
     )?;
     let id = tx.last_insert_rowid();
+    for (item, _) in &batch {
+        tx.execute("INSERT INTO poll_members VALUES(?,?)", params![id, item])?;
+    }
     tx.commit()?;
     Ok(json!({"id":id,"names":names}))
 }
-pub fn rules() -> [Option<i64>; 2] {
-    // Only operator-verified CNY buyer prices and known per-item fees are eligible.
-    ["BUFF", "UU"].map(|p| {
-        if env::var("STEAMDT_VERIFIED_CNY").as_deref() != Ok("1") {
-            return None;
-        }
-        env::var(format!("STEAMDT_{p}_FEE_FEN"))
-            .ok()?
-            .parse::<i64>()
-            .ok()
-            .filter(|n| (0..=100000).contains(n))
+pub fn rules() -> [Option<i64>; 3] {
+    ["BUFF", "UU", "C5"].map(|p| match env::var(format!("STEAMDT_{p}_FEE_FEN")) {
+        Ok(v) => v.parse::<i64>().ok().filter(|n| (0..=100000).contains(n)),
+        Err(_) => Some(0),
     })
 }
 fn record(
@@ -84,11 +169,20 @@ fn record(
     now: i64,
     fees: [Option<i64>; 2],
 ) -> Result<(i64, i64)> {
-    db.execute("DELETE FROM live_items", [])?;
     let mut fresh = 0;
     let mut priced = 0;
-    for (name, category) in ITEMS {
-        let Some((id,target))=db.query_row("SELECT id,COALESCE(target,7000) FROM items LEFT JOIN watch ON item=id WHERE market_hash_name=? AND COALESCE(enabled,1)=1",[name],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).optional()? else{continue};
+    let mut stmt=db.prepare("SELECT i.id,i.market_hash_name,i.category,coalesce(w.target,7000),t.mode FROM tracking t JOIN items i ON i.id=t.item LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1")?;
+    let mut items = stmt.query([])?;
+    while let Some(item) = items.next()? {
+        let name = item.get::<_, String>(1)?;
+        if !samples.iter().any(|q| q["name"] == name) {
+            continue;
+        }
+        let id = item.get::<_, i64>(0)?;
+        let category = item.get::<_, String>(2)?;
+        let target = item.get::<_, i64>(3)?;
+        let fast = item.get::<_, String>(4)? == "fast";
+        db.execute("DELETE FROM live_items WHERE item=?", [id])?;
         let mut rows = Vec::new();
         for q in samples.iter().filter(|q| q["name"] == name) {
             let Some(at) = q["at"].as_i64().filter(|a| (0..=1800).contains(&(now - a))) else {
@@ -102,8 +196,8 @@ fn record(
                 _ => continue,
             };
             rows.push(Quote {
-                name: name.into(),
-                category: category.into(),
+                name: name.clone(),
+                category: category.clone(),
                 platform: platform.into(),
                 at,
                 fee,
@@ -157,7 +251,7 @@ fn record(
                     if !best.is_null() {
                         priced += 1
                     }
-                    if best["hit"] == true && offer["wide"] == false {
+                    if fast && best["hit"] == true && offer["wide"] == false {
                         let steam = rows.iter().find(|q| q.platform == "STEAM").unwrap();
                         streak(db, id, now, target, steam.at, best)?;
                         continue;
@@ -232,28 +326,52 @@ pub fn finish(
         }
         Outcome::Data(data) => {
             samples = data;
-            (fresh, priced) = record(&tx, &samples, now, src.fees)?;
+            (fresh, priced) = record(
+                &tx,
+                &samples,
+                now,
+                if src.verified {
+                    [src.fees[0], src.fees[1]]
+                } else {
+                    [None; 2]
+                },
+            )?;
             count = 0;
             "采集成功"
         }
     };
     if count != 0 {
-        tx.execute("DELETE FROM streaks", [])?;
+        tx.execute(
+            "DELETE FROM streaks WHERE item IN (SELECT item FROM poll_members WHERE run=?)",
+            [id],
+        )?;
     }
     let (start, expected, manual): (i64, i64, bool) = tx.query_row(
         "SELECT started,expected,manual FROM poll_runs WHERE id=?",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let raw = serde_json::to_string(&samples)?;
+    if count == 0 {
+        tx.execute("UPDATE tracking SET due=CASE mode WHEN 'daily' THEN ((?1+28800)/86400+1)*86400-28800 ELSE ?1+?2 END,last_run=?3 WHERE item IN (SELECT item FROM poll_members WHERE run=?3)",params![start,src.interval,id])?;
+        // Retry omitted daily items later without refetching their successful neighbours.
+        tx.execute("UPDATE tracking SET due=min(due,?1+3600) WHERE mode='daily' AND last_run=?2 AND item NOT IN (SELECT i.id FROM items i JOIN json_each(?3) j ON i.market_hash_name=json_extract(j.value,'$.name'))",params![now,id,raw])?;
+        for table in ["live_items", "streaks"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE item IN (SELECT item FROM poll_members WHERE run=?1) AND item NOT IN (SELECT i.id FROM items i JOIN json_each(?2) j ON i.market_hash_name=json_extract(j.value,'$.name'))"),params![id,raw])?;
+        }
+    } else if paused.is_empty() {
+        // Rotate failed batches behind other overdue items without bypassing provider backoff.
+        tx.execute(
+            "UPDATE tracking SET due=? WHERE item IN (SELECT item FROM poll_members WHERE run=?)",
+            params![now + delay, id],
+        )?;
+    }
     if !manual {
         crate::review::coverage_sample(&tx, start, now, &samples, false)?;
     }
     crate::review::settle(&tx, now)?;
-    let next = if count == 0 {
-        (start + src.interval).max(now + delay)
-    } else {
-        now + delay
-    };
+    let due:Option<i64>=tx.query_row("SELECT min(t.due) FROM tracking t LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1",[],|r|r.get(0))?;
+    let next = due.unwrap_or(start + src.interval).max(now + delay);
     let memory = |file: &str| {
         std::fs::read_to_string(file)
             .ok()?
@@ -276,21 +394,13 @@ pub fn finish(
             memory("/sys/fs/cgroup/memory.current"),
             memory("/sys/fs/cgroup/memory.peak"),
             expected - count_field("bid", Some(true)),
-            2 * expected - count_field("ask", Some(false)),
-            3 * expected - count_field("at", None)
+            3 * expected - count_field("ask", Some(false)),
+            4 * expected - count_field("at", None)
         ],
     )?;
     tx.execute(
         "UPDATE poll_runs SET finished=?,result=?,samples=?,fresh=?,priced=?,latency=? WHERE id=?",
-        params![
-            now,
-            message,
-            serde_json::to_string(&samples)?,
-            fresh,
-            priced,
-            latency,
-            id
-        ],
+        params![now, message, raw, fresh, priced, latency, id],
     )?;
     tx.execute(
         "UPDATE poll_control SET next_at=?,allowed_at=?,failures=?,paused=?",
@@ -299,6 +409,18 @@ pub fn finish(
 
     tx.commit()?;
     Ok(json!({"result":message,"next":next}))
+}
+pub fn latest(db: &Connection) -> Result<Vec<Value>> {
+    let mut stmt=db.prepare("SELECT p.id,p.finished,j.value FROM poll_runs p JOIN json_each(p.samples) j JOIN items i ON i.market_hash_name=json_extract(j.value,'$.name') JOIN tracking t ON t.item=i.id AND t.last_run=p.id WHERE p.id IN (SELECT DISTINCT last_run FROM tracking)")?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut sample: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
+        sample["run"] = json!(r.get::<_, i64>(0)?);
+        sample["sampled"] = json!(r.get::<_, i64>(1)?);
+        out.push(sample);
+    }
+    Ok(out)
 }
 pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
     let mut status=db.query_row("SELECT next_at,allowed_at,failures,paused FROM poll_control",[],|r|Ok(json!({"next":r.get::<_,i64>(0)?,"allowed":r.get::<_,i64>(1)?,"failures":r.get::<_,i64>(2)?,"paused":r.get::<_,String>(3)?})))?;
@@ -318,22 +440,28 @@ pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
     let total=db.query_row("SELECT count(*),count(CASE WHEN result='采集成功' THEN 1 END),COALESCE(sum(expected),0),COALESCE(sum(fresh),0),COALESCE(sum(priced),0) FROM poll_runs WHERE started>=? AND finished IS NOT NULL",[now-86400],|r|Ok(json!({"runs":r.get::<_,i64>(0)?,"ok":r.get::<_,i64>(1)?,"expected":r.get::<_,i64>(2)?,"fresh":r.get::<_,i64>(3)?,"priced":r.get::<_,i64>(4)?})))?;
     status["day"] = total;
     status["health"]=db.query_row("SELECT max(memory),max(peak),sum(missing_bid),sum(missing_ask),sum(missing_time) FROM poll_health JOIN poll_runs ON id=run WHERE started>=? AND result='采集成功'",[now-86400],|r|Ok(json!({"memory":r.get::<_,Option<i64>>(0)?,"peak":r.get::<_,Option<i64>>(1)?,"missingBid":r.get::<_,Option<i64>>(2)?,"missingAsk":r.get::<_,Option<i64>>(3)?,"missingTime":r.get::<_,Option<i64>>(4)?})))?;
-    status["active"]=json!(ITEMS.iter().filter_map(|(n,_)|db.query_row("SELECT market_hash_name FROM items LEFT JOIN watch ON item=id WHERE market_hash_name=? AND COALESCE(enabled,1)=1",[n],|r|r.get::<_,String>(0)).ok()).collect::<Vec<_>>());
-
-    if let Some((time,samples,run))=db.query_row("SELECT finished,samples,id FROM poll_runs WHERE result='采集成功' ORDER BY id DESC LIMIT 1",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).optional()?{
- status["run"]=json!(run);
- status["last"]=json!(time);
- status["samples"]=serde_json::from_str(&samples)?;
- }
+    status["active"]=json!(db.prepare("SELECT market_hash_name FROM items i JOIN tracking t ON t.item=i.id LEFT JOIN watch w ON w.item=i.id WHERE coalesce(w.enabled,1)=1 ORDER BY i.id")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    if let Some((time, run)) = db
+        .query_row(
+            "SELECT finished,id FROM poll_runs WHERE result='采集成功' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    {
+        status["run"] = json!(run);
+        status["last"] = json!(time);
+        status["samples"] = json!(latest(db)?);
+    }
     let mut stmt=db.prepare("SELECT started,result,latency,manual,fresh,priced,expected FROM poll_runs ORDER BY id DESC LIMIT 12")?;
     status["runs"]=json!(stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"result":r.get::<_,String>(1)?,"ms":r.get::<_,i64>(2)?,"manual":r.get::<_,bool>(3)?,"fresh":r.get::<_,i64>(4)?,"priced":r.get::<_,i64>(5)?,"expected":r.get::<_,i64>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
-    let mut stmt=db.prepare("SELECT market_hash_name,at,snapshot FROM alerts JOIN items ON item=items.id ORDER BY alerts.id DESC LIMIT 12")?;
+    let mut stmt=db.prepare("SELECT market_hash_name,at,snapshot,alerts.id FROM alerts JOIN items ON item=items.id ORDER BY alerts.id DESC LIMIT 50")?;
     let mut alerts = vec![];
     let mut rs = stmt.query([])?;
     while let Some(r) = rs.next()? {
         let snapshot: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
         alerts.push(
-            json!({"name":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"snapshot":snapshot}),
+            json!({"id":r.get::<_,i64>(3)?,"name":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"snapshot":snapshot}),
         );
     }
     status["alerts"] = json!(alerts);
@@ -420,6 +548,111 @@ mod tests {
         assert_eq!(s["next"], T + 1800);
         Ok(())
     }
+    #[test]
+    fn batches_preserve_prices_sources_and_schedule() -> Result<()> {
+        let mut db = init()?;
+        let mut src = crate::steamdt::fake();
+        src.verified = true;
+        src.fees = [Some(0); 3];
+        panel::settings(&db, &json!({"bid":184,"net":160}), T)?;
+        let name = "Sealed Genesis Terminal";
+        panel::settings(&db, &json!({"name":name,"category":"terminal"}), T)?;
+        let first = reserve(&mut db, T, false, &src)?;
+        assert_eq!(first["names"].as_array().unwrap().len(), 36);
+        let outcome = finish(&mut db, 1, Outcome::Data(sample(T)), T, 0, &src)?;
+        assert_eq!(outcome["next"], T + 60);
+        let second = reserve(&mut db, T + 60, false, &src)?;
+        assert_eq!(second["names"], json!([name]));
+        let mut data = sample(T + 60);
+        for q in &mut data {
+            q["name"] = json!(name);
+        }
+        finish(&mut db, 2, Outcome::Data(data), T + 60, 0, &src)?;
+        let snap = latest(&db)?;
+        assert_eq!(snap.len(), 4);
+        assert!(
+            snap.iter()
+                .all(|q| q["run"] == if q["name"] == name { 2 } else { 1 })
+        );
+        let dashboard = panel::dashboard(&db, T + 60)?;
+        for idx in [0, 36] {
+            assert_eq!(dashboard["items"][idx]["choices"][0]["ratio"], "6.75");
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM streaks", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM coverage_slots WHERE item=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        let job = reserve(&mut db, T + 900, false, &src)?;
+        assert!(!job["names"].as_array().unwrap().contains(&json!(name)));
+        finish(&mut db, 3, Outcome::Rate(120), T + 900, 0, &src)?;
+        assert_eq!(latest(&db)?.len(), 4);
+        assert!(
+            panel::dashboard(&db, T + 2000)?["items"][36]["choices"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        panel::settings(
+            &db,
+            &json!({"item":37,"mode":"local","target":7000,"enabled":true}),
+            T + 2001,
+        )?;
+        setup(&db)?;
+        assert_eq!(latest(&db)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn only_adaptive_items_change_on_complete_weeks() -> Result<()> {
+        let mut db = init()?;
+        let monday = 20003;
+        assert_eq!((monday + 3) % 7, 0);
+        let t = monday * 86400 - 28800;
+        for id in [1, 2, 3, 4] {
+            let mode = if id == 1 { "daily" } else { "fast" };
+            for m in [mode, "auto"] {
+                panel::settings(
+                    &db,
+                    &json!({"item":id,"mode":m,"target":7000,"enabled":true}),
+                    t - 15 * 86400,
+                )?;
+            }
+        }
+        for d in 1..=14 {
+            let at = t - d * 86400;
+            for id in [1, 2, 3, 4, 5] {
+                if id == 3 && d <= 3 {
+                    continue;
+                }
+                let n = if id == 1 {
+                    750
+                } else if id == 4 {
+                    300
+                } else {
+                    299
+                };
+                crate::live::snapshot(&db, id, at, Some(n), None)?;
+            }
+            db.execute("INSERT INTO market_samples(item,at,steam_at,run,currency,cost,net,ratio,platform) VALUES(1,?1,?1,0,'CNY',50,100,'5.00','BUFF')",[at])?;
+        }
+        rebalance(&mut db, t)?;
+        rebalance(&mut db, t + 86400)?;
+        let modes = db
+            .prepare("SELECT mode FROM tracking WHERE item<=5 ORDER BY item")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(modes, ["fast", "daily", "fast", "fast", "fast"]);
+        Ok(())
+    }
+
     #[test]
     fn network_backoff() -> Result<()> {
         let mut db = init()?;

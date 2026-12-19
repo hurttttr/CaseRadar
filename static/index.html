@@ -4,7 +4,7 @@
     name="viewport"
     content="width=device-width,initial-scale=1,viewport-fit=cover"
   />
-  <title>CaseRadar · 箱子与胶囊</title>
+  <title>CaseRadar · CS2 饰品</title>
   <link rel="stylesheet" href="/app.css" />
   <script src="/app.js" defer></script>
   <body>
@@ -12,7 +12,7 @@
       <div class="brand"><i></i>CaseRadar</div>
       <h1>登录本地面板</h1>
       <p id="accessWarning" hidden></p>
-      <p>箱子与胶囊 · 人民币钱包</p>
+      <p>CS2 饰品 · 人民币钱包</p>
       <label
         >管理员密码<input
           type="password"
@@ -62,6 +62,7 @@
           </div>
         </div>
         <div id="notice" hidden role="status"></div>
+        <section id="dealNotice" class="card" aria-live="polite" hidden></section>
         <section id="metrics"></section>
         <div id="grid">
           <section class="card" id="trend">
@@ -75,6 +76,13 @@
               </select>
             </div>
             <select id="pick" aria-label="趋势商品"></select>
+            <select id="seriesMode" aria-label="趋势类型">
+              <option value="auto">按采集频率显示</option>
+              <option value="intraday">分时折扣</option>
+              <option value="median">每日成交中位价 · USD</option>
+              <option value="sold">每日成交量 · 件</option>
+              <option value="ratio">每日折扣 · 折</option>
+            </select>
             <div id="plot"></div>
           </section>
           <section class="card" id="tasks"></section>
@@ -92,16 +100,25 @@
                   <option value="">全部品类</option>
                   <option value="case">武器箱</option>
                   <option value="capsule">胶囊</option>
+                  <option value="package">礼包</option>
+                  <option value="terminal">密封终端</option>
+                  <option value="skin">枪皮</option>
+                </select>
+                <select id="ranking" aria-label="排序">
+                  <option value="discount">折扣优先</option>
+                  <option value="volume">24h 成交量优先</option>
                 </select>
                 <select id="platform" aria-label="平台">
                   <option value="">全部平台</option>
                   <option>BUFF</option>
-                  <option>UU</option></select
+                  <option>UU</option><option>C5</option></select
                 ><label class="check"
                   ><input id="hit" type="checkbox" />只看达标</label
                 >
               </div>
             </div>
+            <small id="steamProgress" aria-live="polite"></small>
+            <small>折扣 = 含费买价 ÷ Steam 预计净到 × 10。Steam 和 CS2 分别按净额的 5% 和 10% 估算手续费，每项最低 1 分。实际以 Steam 确认为准。</small>
             <div id="quotes"></div>
             <div id="pages" class="row"></div>
           </section>

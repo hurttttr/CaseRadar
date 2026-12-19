@@ -1,0 +1,6 @@
+# Optional Cloudflare public DNS for the monitor container.
+services:
+  monitor:
+    dns:
+      - 1.1.1.1
+      - 1.0.0.1

@@ -3,6 +3,7 @@ mod channels;
 mod db;
 mod import;
 mod ledger;
+mod live;
 mod monitor;
 mod notify;
 mod panel;

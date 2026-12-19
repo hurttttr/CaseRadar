@@ -5,7 +5,20 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub fn settings(db: &Connection, v: &Value, now: i64) -> Result<Value> {
-    if v["bid"].is_number() {
+    let tx = db.unchecked_transaction()?;
+    let db = &*tx;
+    if let Some(name) = v["name"].as_str() {
+        let name = name.trim();
+        let category = v["category"].as_str().unwrap_or_default();
+        ensure!(
+            !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control),
+            "无效商品名"
+        );
+        ensure!(crate::import::valid_category(category), "未知品类");
+        ensure!(db.execute("INSERT INTO items(market_hash_name,category) VALUES(?,?) ON CONFLICT(market_hash_name) DO NOTHING",[name,category])?==1,"商品已存在，请在观察池修改设置");
+        let id = db.last_insert_rowid();
+        track(db, id, v["mode"].as_str().unwrap_or("daily"), now)?;
+    } else if v["bid"].is_number() {
         let bid = ledger::amount(v, "bid")?;
         let net = ledger::amount(v, "net")?;
         ensure!(net <= bid, "净额超过买方支付价");
@@ -14,6 +27,10 @@ pub fn settings(db: &Connection, v: &Value, now: i64) -> Result<Value> {
             params![bid, net, now],
         )?;
     } else {
+        let id = ledger::num(v, "item")?;
+        if let Some(mode) = v["mode"].as_str() {
+            track(db, id, mode, now)?;
+        }
         let target = ledger::num(v, "target")?;
         ensure!((1..=10000).contains(&target), "目标须在 0.01 到 10 折之间");
         db.execute(
@@ -39,7 +56,30 @@ pub fn settings(db: &Connection, v: &Value, now: i64) -> Result<Value> {
             [ledger::num(v, "item")?],
         )?;
     }
+    if !v["bid"].is_number() {
+        db.execute("UPDATE poll_control SET next_at=min(next_at,allowed_at) WHERE failures=0 AND paused=''",[])?;
+    }
+    tx.commit()?;
     Ok(json!(true))
+}
+
+fn track(db: &Connection, id: i64, mode: &str, now: i64) -> Result<()> {
+    ensure!(
+        matches!(mode, "fast" | "daily" | "local" | "auto"),
+        "无效采集频率"
+    );
+    if mode == "local" {
+        db.execute("DELETE FROM tracking WHERE item=?", [id])?;
+        db.execute("DELETE FROM live_items WHERE item=?", [id])?;
+    } else {
+        if mode == "auto" {
+            db.execute("INSERT INTO tracking(item,mode,added,adaptive) VALUES(?,'daily',?,1) ON CONFLICT(item) DO UPDATE SET adaptive=1",params![id,now])?;
+        } else {
+            db.execute("INSERT INTO tracking(item,mode,added) VALUES(?,?,?) ON CONFLICT(item) DO UPDATE SET mode=excluded.mode,adaptive=0,due=0,bid_at=0 WHERE mode<>excluded.mode OR adaptive=1",params![id,mode,now])?;
+        }
+    }
+    db.execute("INSERT OR REPLACE INTO tracking_events VALUES(?1,?2,coalesce((SELECT mode FROM tracking WHERE item=?1),'local'))",params![id,now])?;
+    Ok(())
 }
 
 pub fn offers(db: &Connection, rows: &[Quote], now: i64, target: i64) -> Result<Value> {
@@ -91,7 +131,7 @@ pub fn offers(db: &Connection, rows: &[Quote], now: i64, target: i64) -> Result<
 }
 
 pub fn dashboard(db: &Connection, now: i64) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT id,market_hash_name,category,COALESCE(enabled,1),COALESCE(target,7000) FROM items LEFT JOIN watch ON item=id ORDER BY id")?;
+    let mut stmt=db.prepare("SELECT id,market_hash_name,category,COALESCE(enabled,1),COALESCE(target,7000),coalesce(t.mode,'local'),coalesce(t.adaptive,0) FROM items LEFT JOIN watch w ON w.item=id LEFT JOIN tracking t ON t.item=id ORDER BY id")?;
     let mut items = vec![];
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -115,6 +155,8 @@ pub fn dashboard(db: &Connection, now: i64) -> Result<Value> {
         item["name"] = json!(r.get::<_, String>(1)?);
         item["category"] = json!(r.get::<_, String>(2)?);
         item["enabled"] = json!(r.get::<_, bool>(3)?);
+        item["adaptive"] = json!(r.get::<_, bool>(6)?);
+        item["mode"] = json!(r.get::<_, String>(5)?);
         item["target"] = json!(target);
         item["quotes"] = json!(qs);
         items.push(item);
@@ -130,6 +172,9 @@ pub fn dashboard(db: &Connection, now: i64) -> Result<Value> {
 pub fn history(db: &Connection, id: i64, days: i64, now: i64) -> Result<Value> {
     ensure!(matches!(days, 7 | 30 | 90 | 365), "区间无效");
     let start = now - days * 86400;
+    if let Some(auto) = crate::live::history(db, id, start, now)? {
+        return Ok(auto);
+    }
     let step = days * 86400 / 720;
     let mut stmt=db.prepare("SELECT platform,ask_fen,bid_fen,buy_fee_fen,net_bid_fen,source_at FROM quotes WHERE item_id=? AND source=CASE WHEN EXISTS(SELECT 1 FROM quotes WHERE item_id=?1 AND source='steamdt') THEN 'steamdt' ELSE 'csv' END AND source_at BETWEEN ? AND ? ORDER BY source_at")?;
     let mut rows = stmt.query(params![id, start - 1800, now])?;
