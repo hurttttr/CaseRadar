@@ -33,7 +33,7 @@ pub fn save(db: &Connection, item: &Value, run: i64, fx: &Value, t: i64) -> Resu
     let cost = best["cost"].as_i64();
     let net = direct["net"].as_i64();
     let changed=db.execute("INSERT OR IGNORE INTO market_samples(item,at,steam_at,run,currency,original,fx_micros,bid,net,buff,uu,c5,platform,cost,ratio,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        params![id,t,steam_at,run,direct["currency"].as_str(),direct["bid"].as_i64(),if direct["currency"]=="USD"{fx["micros"].as_i64()}else{None},direct["cny"].as_i64(),net,price("BUFF"),price("UU"),price("C5"),best["platform"].as_str(),cost,best["ratio"].as_str(),best["expires"].as_i64()])?;
+        params![id,t,steam_at,run,direct["currency"].as_str(),direct["bid"].as_i64(),match direct["currency"].as_str(){Some("USD")=>fx["micros"].as_i64(),Some("JPY")=>fx["jpyMicros"].as_i64(),_=>None},direct["cny"].as_i64(),net,price("BUFF"),price("UU"),price("C5"),best["platform"].as_str(),cost,best["ratio"].as_str(),best["expires"].as_i64()])?;
     if item["mode"] == "daily"
         || changed == 0
         || previous.is_some_and(|(below, at)| below && t - at < 1800)

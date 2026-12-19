@@ -151,7 +151,7 @@ pub fn dashboard(db: &Connection, now: i64) -> Result<Value> {
         };
         let mut item = offers(db, &qs, now, target)?;
         item["id"] = json!(id);
-        item["source"] = json!(if live.is_some() { "SteamDT" } else { "CSV" });
+        item["source"] = json!(if live.is_some() { "SteamDT" } else { "本地" });
         item["name"] = json!(r.get::<_, String>(1)?);
         item["category"] = json!(r.get::<_, String>(2)?);
         item["enabled"] = json!(r.get::<_, bool>(3)?);
@@ -161,12 +161,7 @@ pub fn dashboard(db: &Connection, now: i64) -> Result<Value> {
         item["quotes"] = json!(qs);
         items.push(item);
     }
-    let last: Option<i64> = db.query_row(
-        "SELECT MAX(fetched_at) FROM quotes WHERE source='csv'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(json!({"now":now,"last":last,"items":items,"lots":ledger::list(db)?}))
+    Ok(json!({"now":now,"last":Value::Null,"items":items,"lots":ledger::list(db)?}))
 }
 
 pub fn history(db: &Connection, id: i64, days: i64, now: i64) -> Result<Value> {

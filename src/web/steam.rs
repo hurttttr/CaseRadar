@@ -1,4 +1,5 @@
 use super::*;
+use crate::steam_accel::{AccelConfig, AccelMode, LocalTunnel};
 use reqwest::{Client, Url};
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,46 +11,114 @@ pub(super) struct Account {
     pub id: Option<String>,
     pending: Option<(String, i64)>,
 }
-pub(super) struct Service {
+impl Account {
+    pub(super) fn from_id(id: Option<String>) -> Self {
+        Self { id, pending: None }
+    }
+}
+struct NetClients {
     client: Client,
-    market: Mutex<Market>,
     rates: Client,
+    cfg: AccelConfig,
+    tunnel: Option<LocalTunnel>,
+    proxy_kind: Option<String>,
+}
+pub(super) struct Service {
+    net: Mutex<NetClients>,
+    market: Mutex<Market>,
     inventory: Semaphore,
 }
 fn error(s: &str) -> Error {
     (StatusCode::BAD_GATEWAY, s.into())
 }
+fn build_clients(cfg: AccelConfig) -> Result<NetClients> {
+    let mut builder = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12));
+    let mut rates = Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8));
+    let mut proxy_kind = None;
+    let mut tunnel = None;
+    if let Ok(raw) = env::var("STEAM_PROXY")
+        && !raw.trim().is_empty()
+    {
+        let trimmed = raw.trim();
+        let kind = trimmed
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "proxy".into());
+        let proxy = reqwest::Proxy::all(trimmed)
+            .map_err(|_| anyhow::anyhow!("STEAM_PROXY 地址无效"))?;
+        rates = rates.proxy(proxy.clone());
+        builder = builder.proxy(proxy);
+        proxy_kind = Some(kind);
+    } else if cfg.mode == AccelMode::Watt {
+        let ips = cfg.resolved_ips()?;
+        let t = LocalTunnel::start(ips, cfg.fragment)?;
+        let proxy = reqwest::Proxy::all(t.proxy_url())?;
+        builder = builder.proxy(proxy);
+        tunnel = Some(t);
+    }
+    Ok(NetClients {
+        client: builder.build()?,
+        rates: rates.build()?,
+        cfg,
+        tunnel,
+        proxy_kind,
+    })
+}
 impl Service {
-    pub fn new() -> Result<Self> {
-        let mut builder = Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12));
-        if let Ok(proxy) = env::var("STEAM_PROXY")
-            && !proxy.trim().is_empty()
-        {
-            let proxy = reqwest::Proxy::all(proxy.trim())
-                .map_err(|_| anyhow::anyhow!("STEAM_PROXY 地址无效"))?;
-            builder = builder.proxy(proxy);
-        }
+    pub fn new(cfg: AccelConfig) -> Result<Self> {
         Ok(Self {
-            client: builder.build()?,
+            net: Mutex::new(build_clients(cfg)?),
             market: Default::default(),
-            rates: Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(8))
-                .build()?,
             inventory: Semaphore::new(1),
         })
+    }
+    pub fn apply_network(&self, cfg: AccelConfig) -> Result<()> {
+        let built = build_clients(cfg)?;
+        *self.net.lock().unwrap() = built;
+        Ok(())
+    }
+    fn client(&self) -> Client {
+        self.net.lock().unwrap().client.clone()
+    }
+    fn rates_client(&self) -> Client {
+        self.net.lock().unwrap().rates.clone()
+    }
+    fn cfg(&self) -> AccelConfig {
+        self.net.lock().unwrap().cfg.clone()
+    }
+    fn proxy_kind(&self) -> Option<String> {
+        self.net.lock().unwrap().proxy_kind.clone()
+    }
+    fn active_ip(&self) -> Option<String> {
+        self.net
+            .lock()
+            .unwrap()
+            .tunnel
+            .as_ref()
+            .and_then(LocalTunnel::active_ip)
+    }
+    fn cn_header(&self) -> bool {
+        self.net.lock().unwrap().cfg.cn_header
+    }
+    pub fn network_summary(&self, from_web: bool) -> Value {
+        let net = self.net.lock().unwrap();
+        let active_ip = net.tunnel.as_ref().and_then(LocalTunnel::active_ip);
+        net.cfg
+            .public(net.proxy_kind.as_deref(), from_web, active_ip)
     }
     async fn read(
         &self,
         request: reqwest::RequestBuilder,
         limit: usize,
     ) -> std::result::Result<Vec<u8>, Error> {
-        let fail = || error("Steam 连接失败，请检查网络或 STEAM_PROXY");
+        let fail = || error("Steam 连接失败，请检查 Watt 加速节点或 STEAM_PROXY");
         let mut r = request.send().await.map_err(|_| fail())?;
         match r.status().as_u16() {
             200 => {}
@@ -86,11 +155,12 @@ fn account<T>(
     h: &HeaderMap,
     f: impl FnOnce(&mut Account) -> T,
 ) -> std::result::Result<T, Error> {
+    let key = hash_token(cookie(h, app.lan));
     let mut auth = app.auth.lock().unwrap();
     let session = auth
         .sessions
         .iter_mut()
-        .find(|(id, _, until, _)| id == cookie(h, app.lan) && *until > now())
+        .find(|(id, _, until, _)| *id == key && *until > now())
         .ok_or_else(busy)?;
     Ok(f(&mut session.3))
 }
@@ -159,7 +229,7 @@ pub(super) async fn verify(
     v.insert("openid.mode".into(), "check_authentication".into());
     let service = &app.steam;
     let response = service
-        .read(service.client.post(OPENID).form(&v), 8192)
+        .read(service.client().post(OPENID).form(&v), 8192)
         .await?;
     if !String::from_utf8_lossy(&response)
         .lines()
@@ -168,10 +238,31 @@ pub(super) async fn verify(
         return Err(failed());
     }
     account(&app, &h, |a| a.id = Some(id.clone()))?;
+    let key = hash_token(cookie(&h, app.lan));
+    let sid = id.clone();
+    let _ = app
+        .execute(move |s| {
+            s.db.execute(
+                "UPDATE sessions SET steam_id=? WHERE id_hash=?",
+                rusqlite::params![sid, key],
+            )?;
+            Ok(())
+        })
+        .await;
     Ok(Json(json!(id)))
 }
 pub(super) async fn unlink(State(app): State<App>, h: HeaderMap) -> Reply {
     account(&app, &h, |a| *a = Account::default())?;
+    let key = hash_token(cookie(&h, app.lan));
+    let _ = app
+        .execute(move |s| {
+            s.db.execute(
+                "UPDATE sessions SET steam_id=NULL WHERE id_hash=?",
+                [key],
+            )?;
+            Ok(())
+        })
+        .await;
     Ok(Json(json!(true)))
 }
 
@@ -224,7 +315,7 @@ pub(super) async fn inventory(State(app): State<App>, h: HeaderMap) -> Reply {
     let mut stock = Stock::new();
     let mut cursor = String::new();
     for _ in 0..20 {
-        let mut req = s.client.get(format!(
+        let mut req = s.client().get(format!(
             "https://steamcommunity.com/inventory/{id}/730/2?l=english&count=500"
         ));
         if !cursor.is_empty() {
@@ -261,6 +352,7 @@ fn order(v: &Value) -> Option<Value> {
     let currency = match book["eCurrency"].as_u64()? {
         23 => "CNY",
         1 => "USD",
+        8 => "JPY",
         3 => "EUR",
         2 => "GBP",
         _ => return None,
@@ -280,14 +372,27 @@ fn micros(rate: f64) -> Option<i64> {
         .contains(&rate)
         .then(|| (rate * 1_000_000.0).round() as i64)
 }
+// Steam represents JPY in hundredths too, e.g. 1900 for a 19 yen order.
+fn yen_micros(cny_per_usd: i64, yen_per_usd: f64) -> Option<i64> {
+    let rate = cny_per_usd as f64 / yen_per_usd;
+    (10_000.0..=150_000.0)
+        .contains(&rate)
+        .then(|| rate.round() as i64)
+}
+
 fn convert(amount: i64, currency: &str, fx: &Value, t: i64) -> Option<i64> {
     if !(1..=100_000_000_000).contains(&amount) {
         return None;
     }
     match currency {
         "CNY" => Some(amount),
-        "USD" if (0..900).contains(&(t - fx["at"].as_i64()?)) => {
-            let rate = fx["micros"].as_i64()?;
+        "USD" | "JPY" if (0..900).contains(&(t - fx["at"].as_i64()?)) => {
+            let rate = fx[if currency == "JPY" {
+                "jpyMicros"
+            } else {
+                "micros"
+            }]
+            .as_i64()?;
             Some((amount * rate + 500_000) / 1_000_000)
         }
         _ => None,
@@ -309,7 +414,7 @@ fn proceeds(total: i64) -> Option<i64> {
 impl Service {
     async fn exchange(&self) -> Option<Value> {
         let request = self
-            .rates
+            .rates_client()
             .get("https://api.coinbase.com/v2/exchange-rates?currency=USD");
         if let Ok(v) = self.json(request, 256 * 1024).await
             && v["data"]["currency"] == "USD"
@@ -318,11 +423,15 @@ impl Service {
                 .and_then(|s| s.parse().ok())
                 .and_then(micros)
         {
-            return Some(json!({"micros":rate,"at":now(),"source":"Coinbase"}));
+            let jpy = v["data"]["rates"]["JPY"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .and_then(|n| yen_micros(rate, n));
+            return Some(json!({"micros":rate,"jpyMicros":jpy,"at":now(),"source":"Coinbase"}));
         }
         let v = self
             .json(
-                self.rates
+                self.rates_client()
                     .get("https://api.frankfurter.dev/v2/rate/USD/CNY"),
                 8192,
             )
@@ -335,13 +444,24 @@ impl Service {
         if !(0..=432000).contains(&(now() - date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())) {
             return None;
         }
+        let usd = micros(v["rate"].as_f64()?)?;
+        let jpy = self
+            .json(
+                self.rates_client()
+                    .get("https://api.frankfurter.dev/v2/rate/USD/JPY"),
+                8192,
+            )
+            .await
+            .ok()
+            .filter(|q| q["base"] == "USD" && q["quote"] == "JPY" && q["date"] == v["date"])
+            .and_then(|q| yen_micros(usd, q["rate"].as_f64()?));
         Some(
-            json!({"micros":micros(v["rate"].as_f64()?)?,"at":now(),"source":"Frankfurter 参考价","date":date.to_string()}),
+            json!({"micros":usd,"jpyMicros":jpy,"at":now(),"source":"Frankfurter 参考价","date":date.to_string()}),
         )
     }
     async fn request_bid(&self, name: &str) -> std::result::Result<Value, Error> {
-        let req = self
-            .client
+        let mut req = self
+            .client()
             .get("https://steamcommunity.com/market/orderbook")
             .query(&[
                 ("q", "Load"),
@@ -349,6 +469,9 @@ impl Service {
                 ("currency", "23"),
                 ("country", "CN"),
             ]);
+        if self.cn_header() {
+            req = req.header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.5");
+        }
         order(&self.json(req, 1024 * 1024).await?).ok_or_else(|| error("无法识别 Steam 订单簿"))
     }
     // Run on the DB worker after either side of a quote changes, even with no web clients.
@@ -427,7 +550,8 @@ impl Service {
             estimate(&s.db, item, q, &market.fx, samples, s.source.fees, t)?;
         }
         value["source"] = source;
-        value["market"] = json!({"fx":market.fx,"message":market.message});
+        let from_web = crate::steam_accel::has_web_config(&s.db)?;
+        value["market"] = json!({"fx":market.fx,"message":market.message,"network":self.network_summary(from_web)});
         Ok(value)
     }
 }
@@ -454,9 +578,6 @@ fn estimate(
     use crate::{import::Quote, steamdt::fen};
     let at = q["at"].as_i64().unwrap_or_default();
     if !(0..900).contains(&(t - at)) {
-        return Ok(());
-    }
-    if item["choices"][0].is_object() && item["source"] == "CSV" {
         return Ok(());
     }
     item["direct"] = q.clone();
@@ -507,7 +628,7 @@ fn estimate(
     let mut offers = panel::offers(db, &rows, t, item["target"].as_i64().unwrap_or(7000))?;
     for choice in offers["choices"].as_array_mut().unwrap() {
         let mut expires = at + 899;
-        if q["currency"] == "USD" {
+        if q["currency"] != "CNY" {
             expires = expires.min(fx["at"].as_i64().unwrap_or_default() + 899);
         }
         choice["expires"] = json!(expires.min(choice["expires"].as_i64().unwrap()));
@@ -539,7 +660,7 @@ pub(super) async fn volumes(app: App) {
         for (id, name) in pending.unwrap_or_default() {
             let req = app
                 .steam
-                .client
+                .client()
                 .get("https://steamcommunity.com/market/priceoverview/")
                 .query(&[
                     ("appid", "730"),
@@ -639,9 +760,129 @@ fn recent_bid(q: &Value) -> bool {
     q["at"].as_i64().is_some_and(|t| now() - t < 900)
 }
 
+pub(super) async fn get_network(State(app): State<App>) -> Reply {
+    let from_web = app
+        .execute(|s| crate::steam_accel::has_web_config(&s.db))
+        .await?;
+    Ok(Json(app.steam.network_summary(from_web)))
+}
+
+pub(super) async fn save_network(State(app): State<App>, Json(v): Json<Value>) -> Reply {
+    let cfg = app.execute(move |s| AccelConfig::save(&s.db, &v)).await?;
+    app.steam
+        .apply_network(cfg)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let from_web = app
+        .execute(|s| crate::steam_accel::has_web_config(&s.db))
+        .await?;
+    Ok(Json(app.steam.network_summary(from_web)))
+}
+
+pub(super) async fn test_network(State(app): State<App>) -> Reply {
+    let proxy_kind = app.steam.proxy_kind();
+    let cfg = app.steam.cfg();
+    let nodes = if proxy_kind.is_none() && cfg.mode == AccelMode::Watt {
+        let ips = cfg.resolved_ips().unwrap_or_default();
+        crate::steam_accel::bench_ips(&ips).await
+    } else {
+        vec![]
+    };
+    let start = std::time::Instant::now();
+    let probe = app.steam.request_bid("Kilowatt Case").await;
+    let latency = start.elapsed().as_millis() as i64;
+    let active_ip = app.steam.active_ip();
+    let cn_ref = if probe.is_ok() {
+        let req = app
+            .steam
+            .client()
+            .get("https://steamcommunity.com/market/priceoverview/")
+            .query(&[
+                ("appid", "730"),
+                ("currency", "23"),
+                ("market_hash_name", "Kilowatt Case"),
+            ]);
+        app.steam
+            .json(req, 65536)
+            .await
+            .ok()
+            .filter(|v| v["success"] == true)
+            .map(|v| {
+                json!({
+                    "lowest": v["lowest_price"].clone(),
+                    "median": v["median_price"].clone(),
+                    "volume": v["volume"].clone(),
+                })
+            })
+    } else {
+        None
+    };
+    let (ok, currency, bid, err, hint) = match probe {
+        Ok(v) => {
+            let cur = v["currency"].as_str().unwrap_or("未知").to_owned();
+            let h = if cur == "CNY" {
+                "已直连获取国区人民币报价，无需汇率换算。"
+            } else {
+                "已连通 Steam，但 orderbook 按出口 IP 强制返回非人民币币种（系统将按实时汇率换算）。下方同时附带 priceoverview 国区人民币参考价（不含最高求购）。"
+            };
+            (true, Some(cur), v["bid"].clone(), None, Some(h))
+        }
+        Err((StatusCode::TOO_MANY_REQUESTS, msg)) => (
+            false,
+            None,
+            Value::Null,
+            Some(msg),
+            Some("TLS 与节点本身已连通，只是触发了 Steam 短期频率限制，稍后重试即可。"),
+        ),
+        Err((_, msg)) => {
+            let h = if proxy_kind.is_none() && cfg.mode == AccelMode::Watt {
+                "可尝试在下方节点列表中更换其他 Akamai IP、开关 TLS 分片，或配置 STEAM_PROXY。"
+            } else {
+                "请检查网络连接或 STEAM_PROXY 配置。"
+            };
+            (false, None, Value::Null, Some(msg), Some(h))
+        }
+    };
+    Ok(Json(json!({
+        "ok": ok,
+        "modeLabel": if proxy_kind.is_some() {
+            format!("外部代理 ({})", proxy_kind.as_deref().unwrap_or("proxy"))
+        } else {
+            cfg.mode.label().to_owned()
+        },
+        "activeIp": active_ip,
+        "latencyMs": latency,
+        "currency": currency,
+        "bid": bid,
+        "cnRef": cn_ref,
+        "nodes": nodes,
+        "error": err,
+        "hint": hint,
+        "proxyConfigured": proxy_kind.is_some(),
+        "proxyKind": proxy_kind,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn japan_proxy_yen_bid() {
+        let q =
+            order(&json!({"data":{"success":true,"data":{"eCurrency":8,"amtMaxBuyOrder":1900}}}))
+                .unwrap();
+        assert_eq!(q["currency"], "JPY");
+        let fx = json!({"micros":6704973,"jpyMicros":yen_micros(6704973,161.781),"at":1000});
+        assert_eq!(
+            convert(q["bid"].as_i64().unwrap(), "JPY", &fx, 1001),
+            Some(79)
+        );
+        assert_eq!(convert(1900, "JPY", &fx, 1900), None);
+        assert_eq!(
+            convert(1900, "JPY", &json!({"micros":6704973,"at":1000}), 1001),
+            None
+        );
+        assert_eq!(yen_micros(6704973, 0.0), None);
+    }
     #[test]
     fn forex_precision_expiry_and_fees() {
         let fx = json!({"micros":6705397,"at":1000});

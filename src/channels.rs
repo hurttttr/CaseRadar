@@ -9,11 +9,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
 pub const KINDS: [&str; 6] = ["deal", "priority", "due", "fault", "weekly", "monthly"];
-pub const QQ_WARNING: &str = "腾讯已公告停止主动推送。仅供核验出站权限，请设置其他可用渠道。";
+pub const QQ_WARNING: &str = "QQ 官方机器人需填写 AppID、AppSecret 与目标 openid（非 QQ 号），可通过 Webhook 回调自动捕获 openid。主动消息受官方平台配额与权限规则限制。";
+static QQ_MSG_SEQ: AtomicU32 = AtomicU32::new(1);
+fn next_msg_seq() -> u32 {
+    QQ_MSG_SEQ.fetch_add(1, Ordering::Relaxed) % 100000 + 1
+}
 #[derive(Clone)]
 pub struct Channel {
     pub id: String,
@@ -141,7 +146,10 @@ impl Channel {
         );
         let kind = field(v, "kind")?;
         ensure!(
-            matches!(kind, "bark" | "webhook" | "onebot" | "telegram" | "smtp"),
+            matches!(
+                kind,
+                "bark" | "webhook" | "onebot" | "telegram" | "smtp" | "qq_official"
+            ),
             "不支持此渠道"
         );
         ensure!(v["data"].is_object(), "缺少渠道参数");
@@ -193,6 +201,25 @@ impl Channel {
                         .is_some_and(|n| (1..65536).contains(&n)),
                     "端口无效"
                 );
+            }
+            "qq_official" => {
+                let app = field(&data, "app")?;
+                ensure!(safe(app), "AppID 格式无效");
+                field(&data, "secret")?;
+                if let Some(target) = data["target"].as_str().map(str::trim) {
+                    if !target.is_empty() {
+                        ensure!(safe(target), "目标 openid 格式无效");
+                        data["target"] = json!(target);
+                    } else {
+                        data["target"] = json!("");
+                    }
+                } else {
+                    data["target"] = json!("");
+                }
+                if let Some(tt) = v["target_type"].as_str() {
+                    ensure!(matches!(tt, "users" | "groups"), "目标类型错误");
+                    group = tt == "groups";
+                }
             }
             _ => {}
         }
@@ -278,7 +305,9 @@ pub struct Transport {
 fn classify(kind: &str, status: u16, v: &Value, retry: u64) -> Outcome {
     let code = v["code"]
         .as_i64()
-        .or_else(|| v["code"].as_str()?.parse().ok());
+        .or_else(|| v["code"].as_str()?.parse().ok())
+        .or_else(|| v["err_code"].as_i64())
+        .or_else(|| v["err_code"].as_str()?.parse().ok());
     if status == 429 || v["error_code"] == 429 {
         return Outcome::Retry(
             retry
@@ -369,31 +398,55 @@ impl Transport {
             return Ok(t.clone());
         }
         cache.remove(&key);
-        let r = self
-            .client
-            .post(format!("{}/app/getAppAccessToken", self.qq_host))
-            .json(&json!({"appId":d["app"],"clientSecret":d["secret"]}))
-            .send()
-            .await
-            .map_err(|_| Outcome::Retry(0))?;
-        let (status, v, wait) = response(r).await;
-        if status == 429 {
-            return Err(Outcome::Retry(wait));
+        let token_urls: Vec<String> = if self.qq_host == "https://api.bot.qq.com" {
+            vec![
+                "https://bots.qq.com/app/getAppAccessToken".into(),
+                "https://api.bot.qq.com/app/getAppAccessToken".into(),
+            ]
+        } else {
+            vec![format!("{}/app/getAppAccessToken", self.qq_host)]
+        };
+        let mut last_err = Outcome::Retry(0);
+        let mut token = None;
+        let mut expires_in = 0u64;
+        for url in token_urls {
+            let r = match self
+                .client
+                .post(&url)
+                .json(&json!({"appId":d["app"],"clientSecret":d["secret"]}))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    last_err = Outcome::Retry(0);
+                    continue;
+                }
+            };
+            let (status, v, wait) = response(r).await;
+            if status == 429 {
+                return Err(Outcome::Retry(wait));
+            }
+            if status >= 500 {
+                last_err = Outcome::Retry(0);
+                continue;
+            }
+            if status != 200 {
+                return Err(Outcome::Refused);
+            }
+            if let Ok(tok) = field(&v, "access_token") {
+                token = Some(tok.to_string());
+                expires_in = v["expires_in"]
+                    .as_u64()
+                    .or_else(|| v["expires_in"].as_str()?.parse().ok())
+                    .unwrap_or(7200)
+                    .min(86400);
+                break;
+            }
+            last_err = Outcome::Refused;
         }
-        if status >= 500 {
-            return Err(Outcome::Retry(0));
-        }
-        if status != 200 {
-            return Err(Outcome::Refused);
-        }
-        let token = field(&v, "access_token")
-            .map_err(|_| Outcome::Refused)?
-            .to_string();
-        let seconds = v["expires_in"]
-            .as_u64()
-            .or_else(|| v["expires_in"].as_str()?.parse().ok())
-            .unwrap_or(0)
-            .min(86400);
+        let token = token.ok_or(last_err)?;
+        let seconds = expires_in;
         if seconds > 0 {
             cache.insert(
                 key,
@@ -406,6 +459,91 @@ impl Transport {
         }
         Ok(token)
     }
+    pub async fn test_channel(&self, c: &Channel) -> Value {
+        let start = Instant::now();
+        if c.kind == "qq_official" {
+            let target = c.data["target"].as_str().unwrap_or("").trim();
+            if target.is_empty() {
+                return match self.token(c, true).await {
+                    Ok(_) => json!({
+                        "ok": true,
+                        "stage": "token",
+                        "latencyMs": start.elapsed().as_millis() as i64,
+                        "message": "AppID / AppSecret 验证通过（已成功获取 access_token）。尚未绑定 openid，请通过 Webhook 捕获或手动填写后再发消息测试。",
+                    }),
+                    Err(Outcome::Refused) => json!({
+                        "ok": false,
+                        "stage": "token",
+                        "latencyMs": start.elapsed().as_millis() as i64,
+                        "message": "无法获取 access_token，请检查 AppID 与 AppSecret 是否正确，以及是否已将出口 IP 加入白名单。",
+                    }),
+                    Err(Outcome::Retry(_)) => json!({
+                        "ok": false,
+                        "stage": "token",
+                        "latencyMs": start.elapsed().as_millis() as i64,
+                        "message": "QQ 接口连接失败或限流，请稍后重试。",
+                    }),
+                    Err(_) => json!({
+                        "ok": false,
+                        "stage": "token",
+                        "latencyMs": start.elapsed().as_millis() as i64,
+                        "message": "凭据校验失败，请检查 QQ 开放平台配置。",
+                    }),
+                };
+            }
+        }
+        let payload = json!({
+            "kind": "test",
+            "title": "CaseRadar 通道测试",
+            "text": "如果您收到此消息，说明通知渠道配置正确。",
+        });
+        let outcome = self.send(c, &payload).await;
+        let ms = start.elapsed().as_millis() as i64;
+        match outcome {
+            Outcome::Accepted(msg_id) => json!({
+                "ok": true,
+                "stage": "send",
+                "latencyMs": ms,
+                "message": if msg_id.is_empty() {
+                    "平台已接受测试消息，请查看接收端确认。".to_owned()
+                } else {
+                    format!("平台已接受测试消息（回执 {msg_id}），请查看接收端确认。")
+                },
+            }),
+            Outcome::Refused => json!({
+                "ok": false,
+                "stage": "send",
+                "latencyMs": ms,
+                "message": if c.kind == "qq_official" {
+                    "QQ 平台拒绝了该请求，请检查 AppID、AppSecret、openid 及主动消息权限/IP 白名单。"
+                } else {
+                    "目标平台拒绝了请求，请检查地址、令牌或接收目标配置。"
+                },
+            }),
+            Outcome::Expired => json!({
+                "ok": false,
+                "stage": "send",
+                "latencyMs": ms,
+                "message": "凭证已过期或无效，请检查密钥配置。",
+            }),
+            Outcome::Retry(wait) => json!({
+                "ok": false,
+                "stage": "send",
+                "latencyMs": ms,
+                "message": if wait > 0 {
+                    format!("连接失败或触发限流，请约 {wait} 秒后重试。")
+                } else {
+                    "连接失败或对方服务暂时不可用，请检查网络和地址。".to_owned()
+                },
+            }),
+            Outcome::Unknown => json!({
+                "ok": false,
+                "stage": "send",
+                "latencyMs": ms,
+                "message": "请求已发出但未收到预期回执，请检查接收端是否收到消息以及接口地址是否正确。",
+            }),
+        }
+    }
     pub async fn send(&self, c: &Channel, event: &Value) -> Outcome {
         let d = &c.data;
         let text = event["text"].as_str().unwrap_or("");
@@ -415,17 +553,49 @@ impl Transport {
         for force in [false, true] {
             let req = match c.kind.as_str() {
                 "qq_official" => {
+                    let target = d["target"].as_str().unwrap_or("").trim();
+                    if target.is_empty() {
+                        return Outcome::Refused;
+                    }
                     let token = match self.token(c, force).await {
                         Ok(t) => t,
                         Err(o) => return o,
                     };
-                    let target = d["target"].as_str().unwrap();
                     let typ = if c.group { "groups" } else { "users" };
-                    self.client
-                        .post(format!("{}/v2/{typ}/{target}/messages", self.qq_host))
-                        .header("Authorization", format!("QQBot {token}"))
-                        .header("X-Union-Appid", d["app"].as_str().unwrap())
-                        .json(&json!({"msg_type":0,"content":body}))
+                    let bases: Vec<String> = if self.qq_host == "https://api.bot.qq.com" {
+                        vec![
+                            "https://api.bot.qq.com".into(),
+                            "https://api.sgroup.qq.com".into(),
+                        ]
+                    } else {
+                        vec![self.qq_host.clone()]
+                    };
+                    let seq = next_msg_seq();
+                    let payload = json!({"msg_type":0,"content":body,"msg_seq":seq});
+                    let mut outcome = Outcome::Retry(0);
+                    for base in bases {
+                        let req = self
+                            .client
+                            .post(format!("{base}/v2/{typ}/{target}/messages"))
+                            .header("Authorization", format!("QQBot {token}"))
+                            .header("X-Union-Appid", d["app"].as_str().unwrap())
+                            .json(&payload);
+                        let r = match req.send().await {
+                            Ok(r) => r,
+                            Err(e) if e.is_connect() => {
+                                outcome = Outcome::Retry(0);
+                                continue;
+                            }
+                            Err(_) => return Outcome::Unknown,
+                        };
+                        let (status, v, wait) = response(r).await;
+                        outcome = classify(&c.kind, status, &v, wait);
+                        break;
+                    }
+                    if outcome != Outcome::Expired {
+                        return outcome;
+                    }
+                    continue;
                 }
                 "onebot" => {
                     let (action, k) = if c.group {

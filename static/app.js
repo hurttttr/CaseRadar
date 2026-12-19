@@ -82,30 +82,83 @@ const link = (text, url) =>
   " ↗</a>";
 const row = (a, b) =>
   '<div class="row line"><div>' + a + "</div>" + b + "</div>";
-function message(s) {
-  if ($("modal").open) {
-    $("error").textContent = s;
+let modalBackFn = null,
+  sourceTab = "overview",
+  sourceFilter = "",
+  sourceNetworkCache = null,
+  sourceNetworkTest = null;
+function message(s, isError = false) {
+  if ($("modal").open && isError) {
+    const err = $("error");
+    err.textContent = s;
+    err.hidden = !s;
     return;
   }
   clearTimeout(toast);
   $("message").textContent = s;
+  $("message").classList.toggle("is-error", !!isError);
   $("message").hidden = false;
-  toast = setTimeout(() => ($("message").hidden = true), 4500);
+  toast = setTimeout(() => ($("message").hidden = true), isError ? 5200 : 4000);
 }
-function show(title, html) {
-  $("modal").scrollTop = 0;
+function clearModalError() {
+  const err = $("error");
+  err.textContent = "";
+  err.hidden = true;
+}
+function show(title, html, opts = {}) {
+  const modal = $("modal");
+  modal.dataset.size = opts.size || "md";
   $("caption").textContent = title;
+  const sub = $("modalSub");
+  if (opts.sub) {
+    sub.textContent = opts.sub;
+    sub.hidden = false;
+  } else {
+    sub.textContent = "";
+    sub.hidden = true;
+  }
+  modalBackFn = typeof opts.onBack === "function" ? opts.onBack : null;
+  $("modalBack").hidden = !modalBackFn;
   $("body").innerHTML = html;
-  $("error").textContent = "";
-  if (!$("modal").open) $("modal").showModal();
+  $("body").scrollTop = 0;
+  clearModalError();
+  if (!modal.open) modal.showModal();
+}
+function askConfirm(text, opts = {}) {
+  return new Promise((resolve) => {
+    const dlg = $("confirmModal");
+    $("confirmTitle").textContent = opts.title || "确认操作";
+    $("confirmText").textContent = text;
+    const okBtn = $("confirmOk");
+    okBtn.textContent = opts.confirmText || "确认";
+    okBtn.className = opts.danger ? "danger" : "primary";
+    $("confirmCancel").textContent = opts.cancelText || "取消";
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      dlg.onclose = null;
+      okBtn.onclick = null;
+      $("confirmCancel").onclick = null;
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    okBtn.onclick = () => finish(true);
+    $("confirmCancel").onclick = () => finish(false);
+    dlg.onclose = () => finish(false);
+    dlg.showModal();
+  });
 }
 function loggedOut() {
   steamStock = null;
-
+  sourceNetworkCache = null;
+  sourceNetworkTest = null;
   clearTrend();
   generation++;
   $("drawer").close();
+  if ($("confirmModal").open) $("confirmModal").close();
   $("body").replaceChildren();
+  clearModalError();
   version++;
   data = null;
   $("dealNotice").replaceChildren();
@@ -117,16 +170,15 @@ function loggedOut() {
   $("password").focus();
 }
 async function api(path, body, method = body == null ? "GET" : "POST", signal) {
-  const csv = body instanceof File;
   const res = await fetch("/api/" + path, {
     method,
     signal,
     headers: {
-      "Content-Type": csv ? "text/csv" : "application/json",
+      "Content-Type": "application/json",
       "X-CSRF-Token": data?.csrf || "",
       ...(path === "setup" ? { "X-Radar-Setup": "1" } : {}),
     },
-    body: body == null ? undefined : csv ? body : JSON.stringify(body),
+    body: body == null ? undefined : JSON.stringify(body),
   });
   if (res.status === 401) {
     loggedOut();
@@ -192,21 +244,38 @@ $("hide").onclick = () => {
 $("login").onsubmit = async (e) => {
   e.preventDefault();
   try {
-    await api("login", { password: $("password").value });
+    await api("login", {
+      password: $("password").value,
+      remember: $("remember").checked,
+    });
     $("password").value = "";
     await refresh();
-    if (!data) message("未能建立会话，请检查浏览器 Cookie 和 HTTP 访问设置");
+    if (!data) message("未能建立会话，请检查浏览器 Cookie 和 HTTP 访问设置", true);
   } catch (e) {
-    message(e.message);
+    message(e.message, true);
   }
 };
 $("refresh").onclick = refresh;
+$("sourceQuick").onclick = () => showSource();
 $("close").onclick = () => $("modal").close();
+$("modalBack").onclick = () => {
+  if (modalBackFn) modalBackFn();
+};
+$("modal").addEventListener("click", (e) => {
+  if (e.target === $("modal")) $("modal").close();
+});
+$("confirmModal").addEventListener("click", (e) => {
+  if (e.target === $("confirmModal")) $("confirmModal").close();
+});
 $("filters").onclick = () => {
-  $("drawer").prepend($("filterbar"));
+  $("drawerBody").append($("filterbar"));
   $("drawer").showModal();
 };
+$("drawerClose").onclick = () => $("drawer").close();
 $("done").onclick = () => $("drawer").close();
+$("drawer").addEventListener("click", (e) => {
+  if (e.target === $("drawer")) $("drawer").close();
+});
 $("drawer").onclose = () => $("filters").after($("filterbar"));
 let offline = false;
 function unavailable() {
@@ -420,7 +489,9 @@ function quotes() {
     (fx?.micros && current() - fx.at < 900
       ? " · 1 美元 ≈ " +
         (fx.micros / 1000000).toFixed(4) +
-        " 元（" +
+        " 元" +
+        (fx.jpyMicros ? " · 100 日元 ≈ " + (fx.jpyMicros / 10000).toFixed(4) + " 元" : "") +
+        "（" +
         fx.source +
         " " +
         (fx.date || local(fx.at).slice(11)) +
@@ -448,6 +519,9 @@ function quotes() {
       .map(({ i, b }) => {
         const s = i.quotes.find((x) => x.platform === "STEAM");
         const obs = observations(i);
+        const d = i.direct;
+        const bid = d ? d.cny : s?.bid;
+        const net = d ? d.net : (i.net ?? s?.net);
         const price = (p) => {
           const quote = i.quotes.find((x) => x.platform === p);
           const raw = obs.find((x) => x.platform === p);
@@ -458,55 +532,80 @@ function quotes() {
           const ask =
             quote?.ask ?? (raw?.ask ? Math.round(Number(raw.ask) * 100) : null);
           const best = b?.platform === p;
+          const targetFold = i.target / 1000;
+          let subHtml = "";
+          if (choice) {
+            const ratioNum = Number(choice.ratio);
+            const cls = choice.hit
+              ? "disc-hit"
+              : ratioNum <= targetFold + 0.5
+                ? "disc-near"
+                : "disc-muted";
+            subHtml =
+              '<span class="disc-tag ' +
+              cls +
+              '">' +
+              (choice.hit ? "✓ " : "") +
+              choice.ratio +
+              " 折</span>";
+          } else if (!ask) {
+            subHtml = '<span class="disc-tag disc-muted">暂无报价</span>';
+          } else if (!at || current() - at > 1800) {
+            subHtml = '<span class="disc-tag disc-stale">已过期</span>';
+          } else if (d && Math.abs(d.at - at) > 900) {
+            subHtml =
+              '<span class="disc-tag disc-stale">不同步 · ' +
+              ageLabel({ at }) +
+              "</span>";
+          } else if (quote && quote.fee == null) {
+            subHtml = '<span class="disc-tag disc-stale">买费未设置</span>';
+          } else {
+            subHtml =
+              '<span class="disc-tag disc-muted">' + ageLabel({ at }) + "</span>";
+          }
           return (
-            '<div class="' +
-            (best ? "good" : "") +
-            '"><small>' +
-            (i.links?.[p] ? link(p, i.links[p]) : p) +
-            (best ? " · 最低" : "") +
-            "</small>" +
+            '<div class="price-cell' +
+            (best ? " is-best" : "") +
+            '"><div class="price-head">' +
+            (i.links?.[p] ? link(p, i.links[p]) : '<span class="plat-name">' + p + "</span>") +
+            (best ? '<span class="best-badge">最低</span>' : "") +
+            '</div><div class="price-val">' +
             money(
               choice?.cost ?? (ask == null ? null : ask + (quote?.fee ?? 0)),
             ) +
-            "<small>" +
-            (choice
-              ? (choice.hit ? "✓ " : "") + choice.ratio + " 折"
-              : !ask
-                ? "暂无报价"
-                : !at || current() - at > 1800
-                  ? "已过期"
-                  : d && Math.abs(d.at - at) > 900
-                    ? "不同步 · " + ageLabel({ at })
-                    : quote && quote.fee == null
-                      ? "买费未设置"
-                      : ageLabel({ at })) +
-            "</small></div>"
+            "</div>" +
+            subHtml +
+            "</div>"
           );
         };
-        const d = i.direct;
-        const bid = d ? d.cny : s?.bid;
-        const net = d ? d.net : (i.net ?? s?.net);
+        const cat = categories[i.category] ? i.category : "case";
         return (
-          '<div class="entry"><b>' +
+          '<div class="entry" data-cat="' +
+          esc(cat) +
+          '"><div class="item-cell"><b class="item-title">' +
           name(i.id) +
-          "<small>" +
-          categories[i.category] +
-          " · 目标 " +
+          '</b><div class="item-meta"><span class="cat-badge cat-' +
+          esc(cat) +
+          '">' +
+          categories[cat] +
+          '</span><span class="meta-text">目标 ' +
           (i.target / 1000).toFixed(2) +
-          ' 折</small><small title="' +
+          ' 折</span></div><small class="item-vol" title="' +
           esc(local(i.volumeAt)) +
           '">Steam 24h 成交 ' +
           (i.volume == null ? "—" : i.volume.toLocaleString("zh-CN") + " 件") +
-          "</small></b>" +
+          "</small></div>" +
           price("BUFF") +
           price("UU") +
           price("C5") +
-          "<div><small>Steam 求购 / 净到</small>" +
+          '<div class="steam-cell"><small>Steam 求购 / 净到</small><div class="steam-val">' +
           (d && d.bid == null ? "暂无买单" : money(bid) + " / " + money(net)) +
-          "<small>" +
+          '</div><small class="' +
+          (d?.currency === "CNY" ? "good" : "") +
+          '">' +
           (d
             ? (d.currency === "CNY"
-                ? "人民币直查"
+                ? "● 国区直查"
                 : d.cny
                   ? "折算估值"
                   : "无法折算") +
@@ -516,13 +615,15 @@ function quotes() {
               ? esc(i.source)
               : "等待自动更新") +
           "</small></div>" +
-          btn("核价", "detail", i.id) +
+          btn("核价", "detail", i.id, "btn-sm") +
           "</div>"
         );
       })
       .join("") ||
     '<div class="empty">' +
-      (data.items.length ? "暂无符合条件的商品" : "请先导入 CSV 开始观察") +
+      (data.items.length
+        ? "暂无符合条件的商品"
+        : "请先在「更多 → 观察池」添加商品") +
       "</div>";
   $("pages").innerHTML =
     rows.length > 50
@@ -771,9 +872,7 @@ function report() {
     money(total(ls, "remaining")) +
     " · 待到账 " +
     money(total(ls, "pending")) +
-    "</p>" +
-    btn("导出账本 CSV", "export") +
-    "</div>";
+    "</p></div>";
   for (const [key, title, rows] of [
     ["closed", "按结清月", closed],
     ["received", "按收货月", ls],
@@ -834,24 +933,31 @@ function more() {
   $("more").innerHTML =
     '<div class="row"><h2>数据与账户</h2>' +
     btn("退出登录", "logout") +
-    "</div><p>CSV 最近导入 " +
-    local(data.last) +
+    '</div><p>Steam 加速：' +
+    esc(data.market?.network?.modeLabel || "Watt 模式（内置反代隧道 + TLS 分片）") +
+    (data.market?.network?.proxyConfigured
+      ? "（当前已通过代理 " + esc(data.market.network.proxyKind) + " 连接）"
+      : "") +
     '</p><div class="actions">' +
+    btn("行情源与加速", "source", "", "primary") +
     btn("采集设置", "preferences") +
     btn("管理通知渠道", "manageChannels") +
-    btn("查看行情源", "source") +
     btn("补录 Steam 净额", "fee") +
     btn("通知与渠道", "notifications") +
     "</div><h2>观察池</h2>" +
     btn("添加商品", "addWatch") +
     '<input type="search" id="watchSearch" placeholder="搜索商品名或品类" aria-label="搜索观察池"><div id="watches">' +
     data.items
-      .map((i) =>
-        row(
-          name(i.id) +
+      .map((i) => {
+        const cat = categories[i.category] ? i.category : "case";
+        return row(
+          '<span class="cat-badge cat-' +
+            esc(cat) +
+            '">' +
+            categories[cat] +
+            "</span> " +
+            name(i.id) +
             "<small>" +
-            categories[i.category] +
-            " · " +
             (i.enabled
               ? (i.adaptive ? "自动 · " : "") + frequencies[i.mode]
               : "已暂停") +
@@ -859,8 +965,8 @@ function more() {
             (i.target / 1000).toFixed(2) +
             " 折</small>",
           btn("设置", "watch", i.id),
-        ),
-      )
+        );
+      })
       .join("") +
     "</div>";
   $("watchSearch").oninput = (e) => {
@@ -895,29 +1001,47 @@ const option = (key, text) =>
 const moneyInput = (label, key, v = "") =>
   input(label + "（元）", key, v, "number", 'required min="0.01" step="0.01"');
 const fen = (x) => Math.round(Number(x) * 100);
-function form(title, fields, submit, save) {
+function form(title, fields, submit, save, opts = {}) {
   show(
     title,
     '<form id="entry" class="form">' +
       fields +
-      '<button class="primary">' +
+      '<div class="modal-foot inline-foot">' +
+      '<button type="button" id="entryCancel">' +
+      (opts.onBack ? "返回" : "取消") +
+      "</button>" +
+      '<button type="submit" class="' +
+      (opts.submitClass || "primary") +
+      '">' +
       submit +
-      "</button></form>",
+      "</button></div></form>",
+    opts,
   );
-  const form = $("entry");
-  form.onsubmit = async (e) => {
+  const f = $("entry");
+  $("entryCancel").onclick = () => {
+    if (opts.onBack) opts.onBack();
+    else $("modal").close();
+  };
+  f.onsubmit = async (e) => {
     e.preventDefault();
-    const button = e.submitter || form.querySelector("button");
+    const button = e.submitter || f.querySelector('button[type="submit"]');
     if (button.disabled) return;
     button.disabled = true;
+    clearModalError();
     try {
-      const result = await save(Object.fromEntries(new FormData(form)));
+      const result = await save(Object.fromEntries(new FormData(f)));
       if (result === false) return;
-      $("modal").close();
       await refresh();
-      message("已保存");
+      if (opts.onSuccess) {
+        opts.onSuccess(result);
+      } else if (opts.onBack) {
+        opts.onBack();
+      } else {
+        $("modal").close();
+      }
+      message(opts.successText || "已保存");
     } catch (e) {
-      message(e.message);
+      message(e.message, true);
     } finally {
       button.disabled = false;
     }
@@ -929,18 +1053,19 @@ function operationId() {
   ).join("");
 }
 function purchase(signal = null) {
-  if (!data.items.length) return message("请先导入商品");
+  if (!data.items.length) return message("请先在观察池添加商品", true);
   const key = operationId();
   form(
     signal ? "登记买入 · 信号 #" + signal.id : "登记买入",
-    select(
-      "商品",
-      "item",
-      data.items
-        .filter((i) => !signal || signal.item === i.id)
-        .map((i) => option(i.id, i.name))
-        .join(""),
-    ) +
+    '<div class="form-grid">' +
+      select(
+        "商品",
+        "item",
+        data.items
+          .filter((i) => !signal || signal.item === i.id)
+          .map((i) => option(i.id, i.name))
+          .join(""),
+      ) +
       select(
         "平台",
         "platform",
@@ -951,11 +1076,12 @@ function purchase(signal = null) {
       input("买入件数", "qty", 1, "number", 'required min="1"') +
       moneyInput("实付总成本", "cost") +
       input("收货时间 · 上海", "received", dt(current()), "datetime-local") +
-      input("可售时间 · 可留空", "available", "", "datetime-local", ""),
+      input("可售时间 · 可留空", "available", "", "datetime-local", "") +
+      "</div>",
     "确认买入",
-    (v) => {
+    async (v) => {
       if (
-        !confirm(
+        !(await askConfirm(
           item(v.item).name +
             " · 买入 " +
             v.qty +
@@ -964,7 +1090,8 @@ function purchase(signal = null) {
             "，剩余 " +
             v.qty +
             " 件",
-        )
+          { title: "确认登记买入", confirmText: "确认写入" },
+        ))
       )
         return false;
       return api("lots", {
@@ -1027,7 +1154,7 @@ function sale(id, edit) {
       ) +
       input("到账时间 · 上海", "paid", dt(current()), "datetime-local"),
     "保存记录",
-    (v) => {
+    async (v) => {
       const qty = s?.qty || +v.qty;
       const remaining =
         l.left -
@@ -1035,7 +1162,7 @@ function sale(id, edit) {
           ? qty
           : 0);
       if (
-        !confirm(
+        !(await askConfirm(
           states[v.state] +
             " " +
             qty +
@@ -1045,7 +1172,8 @@ function sale(id, edit) {
             remaining +
             " 件" +
             (v.net ? " · 净到 " + money(fen(v.net)) : ""),
-        )
+          { title: "确认销售记录", confirmText: "保存记录" },
+        ))
       )
         return false;
       const body = {
@@ -1103,153 +1231,85 @@ function detail(i) {
         .join(" ") +
       "</div>" +
       (i.direct?.net
-        ? "<p>Steam 最高求购 " +
+        ? '<div class="kpi-grid kpi-compact">' +
+          '<article class="kpi-card"><small>Steam 最高求购</small><strong>' +
           (masked
             ? "••••"
-            : i.direct.currency + " " + (i.direct.bid / 100).toFixed(2)) +
-          " · 人民币 " +
-          money(i.direct.cny) +
-          " · 预计扣费 " +
+            : esc(i.direct.currency) + " " + (i.direct.bid / 100).toFixed(2)) +
+          "</strong><small>" +
+          (i.direct.currency === "CNY" ? "国区直出" : "折合 " + money(i.direct.cny)) +
+          "</small></article>" +
+          '<article class="kpi-card"><small>预计扣费</small><strong>' +
           money(i.direct.cny - i.direct.net) +
-          " · 净到 " +
+          "</strong><small>Steam 5% + CS2 10%</small></article>" +
+          '<article class="kpi-card"><small>预计净到</small><strong>' +
           money(i.direct.net) +
-          "</p>"
+          "</strong><small>" +
+          local(i.direct.at) +
+          "</small></article>" +
+          '<article class="kpi-card"><small>目标含费上限</small><strong>' +
+          money(i.ceiling) +
+          "</strong><small>目标 " +
+          (i.target / 1000).toFixed(2) +
+          " 折</small></article></div>"
         : "") +
-      i.quotes
-        .map((q) =>
-          row(
-            q.platform +
-              "<small>" +
-              local(q.at) +
-              (current() - q.at > 1800 ? " · 过期" : "") +
-              "</small>",
-            "<div>在售 " +
-              money(q.ask) +
-              (q.platform === "STEAM"
-                ? " · 求购 " + money(q.bid)
-                : " · 买费 " + money(q.fee)) +
-              "</div>",
-          ),
-        )
-        .join("") +
-      "<p>Steam 净到 " +
-      money(i.net ?? s?.net) +
-      (i.checked ? " · 核费于 " + local(i.checked) : "") +
-      " · 目标含费上限 " +
-      money(i.ceiling) +
-      "</p>" +
-      i.choices
-        .filter((b) => b.expires >= current())
-        .map((b) =>
-          row(
-            b.platform + " · " + b.ratio + " 折",
-            "<small>压力测试 · 净额降 5% 为 " +
-              b.down5 +
-              " 折，降 10% 为 " +
-              b.down10 +
-              " 折</small>",
-          ),
-        )
-        .join("") +
-      "<p>" +
-      esc(i.reason || "") +
-      (i.wide ? " · 价差较大" : "") +
-      "</p>" +
-      (!s?.net ? btn("补录净额", "fee", i.id) : ""),
-  );
-}
-$("upload").onclick = () =>
-  form(
-    "导入 CSV",
-    '<p>UTF-8 · 金额用分 · 带时区时间 · 最多 1 MiB、5000 条。净额须经核实。</p><input aria-label="CSV 文件" type="file" name="file" required accept=".csv">',
-    "预览",
-    async (v) => {
-      const p = await api("import/preview", v.file);
-      form(
-        "确认导入",
-        "<b>共 " +
-          p.count +
-          " 条 · 预计新增 " +
-          p.added +
-          " 条</b><p>最多预览 10 条，10 分钟内确认。</p>" +
-          p.rows
-            .map((q) =>
+      (i.quotes.length
+        ? '<section class="sub-panel"><h3>平台核价</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>平台</th><th>在售</th><th>求购 / 买费</th><th>更新时间</th></tr></thead><tbody>' +
+          i.quotes
+            .map(
+              (q) =>
+                "<tr><td><b>" +
+                esc(q.platform) +
+                "</b></td><td>" +
+                money(q.ask) +
+                "</td><td>" +
+                (q.platform === "STEAM"
+                  ? "求购 " + money(q.bid)
+                  : "买费 " + money(q.fee)) +
+                "</td><td>" +
+                local(q.at) +
+                (current() - q.at > 1800 ? ' <span class="pill pill-warn">过期</span>' : "") +
+                "</td></tr>",
+            )
+            .join("") +
+          "</tbody></table></div></section>"
+        : "") +
+      (i.choices.filter((b) => b.expires >= current()).length
+        ? '<section class="sub-panel"><h3>压力测试</h3>' +
+          i.choices
+            .filter((b) => b.expires >= current())
+            .map((b) =>
               row(
-                esc(q.name) + "<small>" + local(q.at) + "</small>",
-                "<div>" +
-                  q.platform +
-                  "<small>卖价 " +
-                  money(q.ask) +
-                  " · 求购 " +
-                  money(q.bid) +
-                  " · 买费 " +
-                  money(q.fee) +
-                  " · 净到 " +
-                  money(q.net) +
-                  "</small></div>",
+                "<b>" + esc(b.platform) + "</b> · " + b.ratio + " 折",
+                "<small>净额降 5% → " +
+                  b.down5 +
+                  " 折 · 降 10% → " +
+                  b.down10 +
+                  " 折</small>",
               ),
             )
-            .join(""),
-        "确认写入",
-        () => api("import/confirm", { id: p.id }),
-      );
-      return false;
+            .join("") +
+          "</section>"
+        : "") +
+      (i.reason || i.wide
+        ? '<p class="warn">' +
+          esc(i.reason || "") +
+          (i.wide ? " · 价差较大" : "") +
+          "</p>"
+        : "") +
+      (!s?.net
+        ? '<div class="actions">' + btn("补录 Steam 净额", "fee", i.id) + "</div>"
+        : ""),
+    {
+      size: "lg",
+      sub:
+        categories[i.category] +
+        " · 目标 " +
+        (i.target / 1000).toFixed(2) +
+        " 折" +
+        (i.checked ? " · 核费于 " + local(i.checked) : ""),
     },
   );
-function exportCsv(lots = data.lots, filename = "ledger.csv") {
-  const lines = [
-    [
-      "批次",
-      "商品",
-      "平台",
-      "数量",
-      "总成本分",
-      "收货",
-      "可售",
-      "未售",
-      "剩余成本分",
-      "已到账分",
-      "待到账分",
-      "结清",
-    ],
-  ];
-  for (const l of lots)
-    lines.push([
-      l.id,
-      item(l.item).name,
-      l.platform,
-      l.qty,
-      l.cost,
-      local(l.received),
-      local(l.available),
-      l.left,
-      l.remaining,
-      l.net,
-      l.pending,
-      local(l.closed),
-    ]);
-  saveCsv(lines, filename);
-}
-function saveCsv(lines, filename) {
-  const csv = lines
-    .map((r) =>
-      r
-        .map(
-          (v) =>
-            '"' +
-            String(v)
-              .replace(/^[=+@-]/, "'$&")
-              .replaceAll('"', '""') +
-            '"',
-        )
-        .join(","),
-    )
-    .join("\r\n");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv" }));
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("button");
@@ -1294,21 +1354,34 @@ document.addEventListener("click", async (e) => {
       case "source":
         showSource();
         break;
+      case "sourceSamples":
+        showSource("samples");
+        break;
+      case "sourceNetwork":
+        showSource("network");
+        break;
       case "poll":
         b.disabled = true;
+        b.textContent = "采集中…";
         try {
           const result = await api("sources/poll", {});
           await refresh();
           if (data) {
-            showSource();
+            showSource(sourceTab);
             message(result.result);
           }
-        } finally {
+        } catch (err) {
           b.disabled = false;
+          b.textContent = "立即采集";
+          throw err;
         }
         break;
       case "preferences":
-        await sourcePreferences();
+        await sourcePreferences(
+          $("modal").open && $("caption").textContent.includes("行情源")
+            ? () => showSource(sourceTab)
+            : null,
+        );
         break;
       case "manageChannels":
         await manageChannels();
@@ -1317,7 +1390,12 @@ document.addEventListener("click", async (e) => {
         fee(i?.quotes.find((q) => q.platform === "STEAM")?.bid);
         break;
       case "manualQuote":
-        manualQuote(i);
+        manualQuote(
+          i,
+          $("caption").textContent.includes("验证")
+            ? () => showValidation()
+            : () => showSource("samples"),
+        );
         break;
       case "validation":
         await showValidation();
@@ -1336,7 +1414,7 @@ document.addEventListener("click", async (e) => {
         }
         $("body").insertAdjacentHTML(
           "beforeend",
-          '<section id="prices">读取走势…</section>',
+          '<section id="prices" class="sub-panel">读取走势…</section>',
         );
         showSeries($("prices"), i, true, version);
         break;
@@ -1401,7 +1479,14 @@ document.addEventListener("click", async (e) => {
           await navigator.clipboard.writeText(i.name);
           message("已复制商品名");
         } catch {
-          window.prompt("请手动复制商品名", i.name);
+          show(
+            "复制商品名",
+            '<p class="muted">浏览器限制自动复制，请全选下方名称后复制：</p><input readonly value="' +
+              esc(i.name) +
+              '" id="copyFallback">',
+            { size: "sm" },
+          );
+          $("copyFallback")?.select();
         }
         break;
       case "buy":
@@ -1419,20 +1504,11 @@ document.addEventListener("click", async (e) => {
       case "correct":
         correctCost(id);
         break;
-      case "analysisCsv":
-        exportAnalysis();
-        break;
       case "reviewSignal":
         reviewForm(reviewData.signals.find((s) => s.id === id));
         break;
       case "linkPurchase":
         purchase(reviewData.signals.find((s) => s.id === id));
-        break;
-      case "exportReview":
-        exportReview();
-        break;
-      case "export":
-        if (!masked || confirm("导出包含实际金额，继续？")) exportCsv();
         break;
       case "logout":
         await api("logout", {});
@@ -1511,143 +1587,534 @@ function problems(qs) {
     (!data.source.fees.some((f) => f != null) ? "币种与费用待核" : "待核费")
   );
 }
+function obsBadge(i, qs) {
+  if (i.direct?.net) return ["Steam 直查", "pill-good"];
+  if (i.source === "SteamDT" && !i.reason) return ["已核费", "pill-good"];
+  const p = problems(qs);
+  if (p.includes("过期") || p.includes("异常")) return [p, "pill-warn"];
+  return [p, "pill-muted"];
+}
 function observationDetails(i) {
   const qs = observations(i);
   if (!qs.length) return "";
+  const [badgeText, badgeCls] = obsBadge(i, qs);
   const rows = ["BUFF", "UU", "C5", "STEAM"]
     .map((p) => {
       const q = qs.find((x) => x.platform === p);
-      return row(
-        "<b>" + p + "</b><small>" + (q ? local(q.at) : "本轮缺失") + "</small>",
-        q
-          ? "<div>在售 " +
-              rawPrice(q.ask) +
-              " · 求购 " +
-              rawPrice(q.bid) +
-              (q.bidState ? "（" + esc(q.bidState) + "）" : "") +
-              "<small>" +
-              ageLabel(q) +
-              " · 在售数 " +
-              (q.sellCount ?? "—") +
-              " · 求购数 " +
-              (q.biddingCount ?? "—") +
-              "</small></div>"
-          : "—",
+      if (!q) {
+        return (
+          "<tr><td><b>" +
+          p +
+          '</b></td><td colspan="4" class="muted">本轮缺失</td></tr>'
+        );
+      }
+      return (
+        "<tr><td><b>" +
+        p +
+        "</b></td><td>" +
+        rawPrice(q.ask) +
+        "</td><td>" +
+        rawPrice(q.bid) +
+        (q.bidState ? ' <small class="inline-note">' + esc(q.bidState) + "</small>" : "") +
+        "</td><td>" +
+        (q.sellCount ?? "—") +
+        " / " +
+        (q.biddingCount ?? "—") +
+        "</td><td>" +
+        ageLabel(q) +
+        "<small>" +
+        local(q.at) +
+        "</small></td></tr>"
       );
     })
     .join("");
   return (
-    "<h2>SteamDT 原始观察</h2>" +
-    btn("手工核实净到", "manualQuote", i.id, "primary") +
-    "<p>原始数值不代表人民币净到。零价按缺失处理。</p>" +
+    '<div class="obs-detail">' +
+    '<div class="row obs-detail-head">' +
+    '<div class="obs-status-wrap"><span class="pill ' +
+    badgeCls +
+    '">' +
+    esc(badgeText) +
+    '</span><small>原始数值不代表人民币净到，零价按缺失处理</small></div>' +
+    btn("手工核实净到", "manualQuote", i.id, "primary btn-sm") +
+    "</div>" +
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>平台</th><th>在售</th><th>求购</th><th>在售 / 求购数</th><th>源时间</th></tr></thead><tbody>' +
     rows +
-    '<p class="warn">' +
-    (i.direct?.net
-      ? "已使用 Steam 直查求购估算净到"
-      : i.source === "SteamDT" && !i.reason
-        ? "已匹配核费"
-        : problems(qs)) +
-    "</p>"
+    "</tbody></table></div></div>"
   );
 }
-function showSource() {
-  const s = data.source,
-    d = s.day;
-  let html =
-    "<p>" +
-    sourceLabel() +
-    " · 密钥" +
-    (s.configured ? "已配置" : "未配置") +
-    "</p>";
-  html += btn("采集设置", "preferences") + btn("48 小时行情验证", "validation");
-  if (!s.configured) {
-    show(
-      "行情源",
-      html + "<p>请在「更多 → 采集设置」添加密钥。CSV 仍可使用。</p>",
-    );
-    return;
-  }
-  html +=
-    "<p>最近成功 " +
-    local(s.last) +
-    " · " +
-    (s.paused ? esc(s.paused) : "下次计划 " + local(s.next)) +
-    '</p><div class="actions">' +
-    btn("立即采集", "poll", "", "primary") +
-    "<small>每 " +
-    s.interval / 60 +
-    " 分钟采集 · 手动与自动共用限额</small></div>";
-  html +=
-    "<h2>最近 24 小时</h2><p>请求成功 " +
+function renderSourceOverview(s, d, net) {
+  const ratePct = d.runs ? Math.round((d.ok / d.runs) * 100) : 0;
+  const syncPct = d.expected ? Math.round((d.fresh / d.expected) * 100) : 0;
+  const missingBid = s.health?.missingBid ?? 0;
+  const missingAsk = s.health?.missingAsk ?? 0;
+  const missingTime = s.health?.missingTime ?? 0;
+  const peak = s.health?.peak
+    ? (s.health.peak / 1048576).toFixed(1) + " MiB"
+    : "—";
+  return (
+    '<div class="stack">' +
+    '<div class="kpi-grid">' +
+    '<article class="kpi-card"><small>请求成功率（24h）</small><strong>' +
     d.ok +
     " / " +
     d.runs +
-    " 轮 · 同步双侧 " +
+    '</strong><small>' +
+    (d.runs ? ratePct + "% · 含手动采集" : "暂无已完成轮次") +
+    "</small></article>" +
+    '<article class="kpi-card"><small>同步双侧样本</small><strong>' +
     d.fresh +
     " / " +
     d.expected +
-    " 个商品样本 · 可净算 " +
+    "</strong><small>" +
+    (d.expected ? syncPct + "% · 买卖差 ≤ 15 分钟" : "等待采样") +
+    "</small></article>" +
+    '<article class="kpi-card"><small>可净算样本</small><strong>' +
     d.priced +
-    " 个</p><p>按已完成的采样统计，含手动采集。此处仅统计 SteamDT 原始采样，另行直查的 Steam 报价不计入。</p>";
-  if (s.day.ok)
-    html +=
-      "<p>成功轮次缺失统计 · Steam 求购 " +
-      s.health.missingBid +
-      " · 买入卖价 " +
-      s.health.missingAsk +
-      " · 来源时间 " +
-      s.health.missingTime +
-      "</p>";
-  if (s.health.peak)
-    html +=
-      "<p>容器运行期内存峰值 " +
-      (s.health.peak / 1048576).toFixed(1) +
-      " MiB</p>";
-  if (s.active.length)
-    html += "<p>正在采样 · " + s.active.map(esc).join("、") + "</p>";
-  else html += "<p>所有观察商品均已暂停。</p>";
-  for (const i of data.items.filter((i) => observations(i).length))
-    html +=
-      "<details open><summary>" +
-      name(i.id) +
-      "</summary>" +
-      observationDetails(i) +
-      "</details>";
-  html +=
-    "<h2>最近采集</h2>" +
-    s.runs
-      .map((r) =>
-        row(
-          local(r.at) +
-            " · " +
-            (r.manual ? "手动" : "自动") +
-            "<small>双侧 " +
-            r.fresh +
-            "/" +
-            r.expected +
-            " · 可净算 " +
-            r.priced +
-            "</small>",
-          "<div>" + esc(r.result) + "<small>" + r.ms + " ms</small></div>",
-        ),
-      )
-      .join("");
-  html +=
-    "<h2>站内提醒</h2>" +
-    (s.alerts
+    "</strong><small>仅统计 SteamDT 原始采样</small></article>" +
+    '<article class="kpi-card"><small>内存峰值</small><strong>' +
+    peak +
+    "</strong><small>容器运行期峰值</small></article>" +
+    "</div>" +
+    (d.ok
+      ? '<section class="sub-panel"><div class="row"><h3>24 小时缺失统计</h3><small>成功轮次累计</small></div><div class="stat-pills">' +
+        '<span class="pill ' +
+        (missingBid ? "pill-warn" : "pill-good") +
+        '">Steam 求购缺失 ' +
+        missingBid +
+        "</span>" +
+        '<span class="pill ' +
+        (missingAsk ? "pill-warn" : "pill-good") +
+        '">买入卖价缺失 ' +
+        missingAsk +
+        "</span>" +
+        '<span class="pill ' +
+        (missingTime ? "pill-warn" : "pill-good") +
+        '">来源时间缺失 ' +
+        missingTime +
+        "</span>" +
+        "</div></section>"
+      : "") +
+    '<section class="sub-panel"><div class="row"><div><h3>Steam 加速（Watt 模式）</h3><small>' +
+    esc(net?.modeLabel || "Watt 模式（内置反代隧道 + TLS 分片）") +
+    (net?.proxyConfigured
+      ? " · 当前已通过代理 " + esc(net.proxyKind) + " 连接"
+      : net?.activeIp
+        ? " · 当前节点 " + esc(net.activeIp)
+        : "") +
+    "</small></div>" +
+    btn("配置与测速", "sourceNetwork", "", "btn-sm") +
+    "</div></section>" +
+    '<details class="sub-panel collapsible">' +
+    '<summary><div class="obs-summary"><b>观察池商品</b><span class="pill pill-blue">' +
+    s.active.length +
+    " 个采样中</span></div></summary>" +
+    (s.active.length
+      ? '<div class="chip-grid">' +
+        s.active.map((n) => '<span class="chip">' + esc(n) + "</span>").join("") +
+        "</div>"
+      : '<p class="muted">所有观察商品均已暂停。</p>') +
+    "</details></div>"
+  );
+}
+function renderSourceSamples() {
+  const items = data.items.filter((i) => observations(i).length);
+  if (!items.length) {
+    return '<div class="empty">暂无 SteamDT 原始采样数据，请点击右上角「立即采集」或等待下次计划轮次。</div>';
+  }
+  const rows = items
+    .map((i) => {
+      const qs = observations(i);
+      const [badgeText, badgeCls] = obsBadge(i, qs);
+      const b = qs.find((x) => x.platform === "BUFF");
+      const u = qs.find((x) => x.platform === "UU");
+      const c = qs.find((x) => x.platform === "C5");
+      const st = qs.find((x) => x.platform === "STEAM");
+      const mini = (lbl, val) =>
+        '<span class="mini-price"><small>' + lbl + "</small>" + rawPrice(val) + "</span>";
+      return (
+        '<details class="obs-item" data-name="' +
+        esc(i.name.toLowerCase()) +
+        '"><summary><div class="obs-summary">' +
+        '<div class="obs-title"><span class="obs-name">' +
+        name(i.id) +
+        '</span><span class="pill ' +
+        badgeCls +
+        '">' +
+        esc(badgeText) +
+        '</span></div>' +
+        '<div class="obs-mini-grid">' +
+        mini("BUFF", b?.ask) +
+        mini("UU", u?.ask) +
+        mini("C5", c?.ask) +
+        mini("Steam", st?.bid) +
+        "</div></div></summary>" +
+        '<div class="obs-body">' +
+        observationDetails(i) +
+        "</div></details>"
+      );
+    })
+    .join("");
+  return (
+    '<div class="stack">' +
+    '<div class="row sample-toolbar">' +
+    '<input type="search" id="obsSearch" placeholder="搜索观察商品…" value="' +
+    esc(sourceFilter) +
+    '" aria-label="筛选原始观察商品">' +
+    '<small class="muted">共 ' +
+    items.length +
+    " 个商品 · 点击条目展开四平台详情</small></div>" +
+    '<div id="obsList" class="obs-list">' +
+    rows +
+    "</div></div>"
+  );
+}
+function renderSourceRuns(s) {
+  if (!s.runs.length) {
+    return '<div class="empty">暂无采集记录</div>';
+  }
+  const body = s.runs
+    .map((r) => {
+      const ok = r.result === "采集成功";
+      const cls = ok
+        ? "pill-good"
+        : r.result.includes("限流")
+          ? "pill-warn"
+          : "pill-danger";
+      return (
+        "<tr><td>" +
+        local(r.at) +
+        '</td><td><span class="pill pill-muted">' +
+        (r.manual ? "手动" : "自动") +
+        '</span></td><td><span class="pill ' +
+        cls +
+        '">' +
+        esc(r.result) +
+        "</span></td><td>" +
+        r.fresh +
+        " / " +
+        r.expected +
+        "</td><td>" +
+        r.priced +
+        "</td><td>" +
+        r.ms +
+        " ms</td></tr>"
+      );
+    })
+    .join("");
+  return (
+    '<div class="sub-panel"><div class="table-wrap"><table class="data-table">' +
+    "<thead><tr><th>时间</th><th>方式</th><th>结果</th><th>双侧同步</th><th>可净算</th><th>耗时</th></tr></thead><tbody>" +
+    body +
+    "</tbody></table></div></div>"
+  );
+}
+function renderSourceAlerts(s) {
+  if (!s.alerts.length) {
+    return '<div class="empty">暂无低于七折的站内提醒</div>';
+  }
+  return (
+    '<div class="sub-panel">' +
+    s.alerts
       .map((a) =>
         a.snapshot.source === "steam-direct"
           ? dealLine(a)
           : row(
-              esc(a.name) + "<small>" + local(a.at) + "</small>",
-              esc(a.snapshot.best.platform) +
+              "<b>" + esc(a.name) + "</b><small>" + local(a.at) + "</small>",
+              '<span class="pill pill-good">' +
+                esc(a.snapshot.best.platform) +
                 " · " +
                 esc(a.snapshot.best.ratio) +
-                " 折",
+                " 折</span>",
             ),
       )
-      .join("") || "<p>暂无达标提醒</p>");
-  show("SteamDT 行情源", html);
+      .join("") +
+    "</div>"
+  );
+}
+function renderNetworkTestBox(r) {
+  if (!r) return "";
+  const isCny = r.ok && r.currency === "CNY";
+  const badgeCls = isCny ? "pill-good" : r.ok ? "pill-warn" : "pill-danger";
+  const badgeLabel = isCny
+    ? "连通 · 国区 CNY 直出"
+    : r.ok
+      ? "连通 · 非国区币种 (" + esc(r.currency) + ")"
+      : "连接失败";
+  const nodeTable = r.nodes?.length
+    ? '<div class="table-wrap"><table class="data-table"><thead><tr><th>Akamai 节点 IP</th><th>TCP 状态</th><th>延迟</th></tr></thead><tbody>' +
+      r.nodes
+        .map(
+          (n) =>
+            '<tr><td class="mono">' +
+            esc(n.ip) +
+            '</td><td><span class="pill ' +
+            (n.ok ? "pill-good" : "pill-danger") +
+            '">' +
+            (n.ok ? "可用" : esc(n.error || "失败")) +
+            "</span></td><td>" +
+            n.ms +
+            " ms</td></tr>",
+        )
+        .join("") +
+      "</tbody></table></div>"
+    : "";
+  return (
+    '<div class="sub-panel net-result">' +
+    '<div class="row"><span class="pill ' +
+    badgeCls +
+    '">' +
+    badgeLabel +
+    "</span><small>耗时 " +
+    r.latencyMs +
+    " ms</small></div>" +
+    '<div class="kpi-grid kpi-compact">' +
+    '<article class="kpi-card"><small>加速方式</small><strong class="kpi-sm">' +
+    esc(r.modeLabel || "—") +
+    "</strong><small>" +
+    (r.proxyConfigured ? "通过代理连接" : "端到端证书校验已开启") +
+    "</small></article>" +
+    '<article class="kpi-card"><small>当前节点 IP</small><strong class="kpi-sm mono">' +
+    esc(r.activeIp || (r.proxyConfigured ? "代理远端" : "系统默认")) +
+    "</strong><small>steamcommunity.com:443</small></article>" +
+    '<article class="kpi-card"><small>样本返回币种</small><strong class="kpi-sm">' +
+    esc(r.currency || "—") +
+    "</strong><small>" +
+    (r.bid != null ? "Kilowatt Case 求购 " + (r.bid / 100).toFixed(2) : "无求购或请求失败") +
+    "</small></article>" +
+    (r.cnRef
+      ? '<article class="kpi-card"><small>国区参考价（priceoverview）</small><strong class="kpi-sm good">' +
+        esc(r.cnRef.lowest || "—") +
+        "</strong><small>中位 " +
+        esc(r.cnRef.median || "—") +
+        " · 24h 量 " +
+        esc(r.cnRef.volume || "—") +
+        "</small></article>"
+      : "") +
+    "</div>" +
+    nodeTable +
+    (r.error ? '<p class="warn">错误：' + esc(r.error) + "</p>" : "") +
+    (r.hint ? '<small class="muted">' + esc(r.hint) + "</small>" : "") +
+    "</div>"
+  );
+}
+function renderSourceNetwork(net) {
+  const mode = net?.mode === "direct" ? "direct" : "watt";
+  const modes = [
+    ["watt", "Watt 模式（内置反代隧道 + TLS 分片，推荐）"],
+    ["direct", "普通直连（不使用隧道）"],
+  ];
+  const defaultPool = (net?.ipPool || []).join(", ");
+  return (
+    '<div class="stack">' +
+    '<div class="info-banner"><small>仿照 Watt Toolkit 本地反向代理思路，在容器内启动仅限 steamcommunity.com:443 的回环隧道，直连 Akamai 节点并将 TLS ClientHello 在 SNI 处分片发送以规避干扰；<b>无需安装根证书</b>，完整保留端到端 TLS 校验。若你本机未开启海外分流且处于大陆直连环境，出口 IP 仍为大陆，orderbook 可直接返回国区 CNY。</small></div>' +
+    (net?.proxyConfigured
+      ? '<div class="sub-panel warn-panel"><b>当前已启用代理：' +
+        esc(net.proxyKind) +
+        '</b><small>STEAM_PROXY 环境变量生效时，Steam 与汇率请求将走外部代理，内置 Watt 隧道仅在移除代理后生效。</small></div>'
+      : "") +
+    '<form id="netForm" class="form sub-panel">' +
+    '<label>Steam 加速模式<select name="mode">' +
+    modes
+      .map(
+        ([k, lbl]) =>
+          '<option value="' + k + '"' + (mode === k ? " selected" : "") + ">" + lbl + "</option>",
+      )
+      .join("") +
+    "</select></label>" +
+    '<div id="wattOpts" class="form"' +
+    (mode === "watt" ? "" : " hidden") +
+    ">" +
+    '<label class="check"><input name="fragment" type="checkbox"' +
+    (net?.fragment !== false ? " checked" : "") +
+    ">启用 TLS ClientHello 分片（绕过 SNI RST 干扰）</label>" +
+    '<label>Akamai 节点 IP 池（可选，留空使用内置池）<textarea name="customIps" rows="3" placeholder="每行或逗号分隔，例如：&#10;23.63.77.13&#10;23.35.100.199">' +
+    esc(net?.customIps || "") +
+    "</textarea><small>当前生效节点池：" +
+    esc(defaultPool || "内置默认池") +
+    "</small></label>" +
+    "</div>" +
+    '<label class="check"><input name="cnHeader" type="checkbox"' +
+    (net?.cnHeader !== false ? " checked" : "") +
+    ">请求附带中文区域头（Accept-Language: zh-CN）</label>" +
+    '<div class="modal-foot inline-foot">' +
+    '<button type="button" id="netReset">恢复默认</button>' +
+    '<button type="button" id="netTest">测速与连接测试</button>' +
+    '<button type="submit" class="primary">保存加速设置</button>' +
+    "</div></form>" +
+    '<div id="netTestResult">' +
+    renderNetworkTestBox(sourceNetworkTest) +
+    "</div></div>"
+  );
+}
+function bindSourceHandlers(s) {
+  for (const t of $("body").querySelectorAll("[data-stab]")) {
+    t.onclick = () => showSource(t.dataset.stab);
+  }
+  const obsSearch = $("obsSearch");
+  if (obsSearch) {
+    const apply = () => {
+      sourceFilter = obsSearch.value.trim().toLowerCase();
+      for (const el of $("obsList").children) {
+        el.hidden = sourceFilter && !el.dataset.name.includes(sourceFilter);
+      }
+    };
+    obsSearch.oninput = apply;
+    if (sourceFilter) apply();
+  }
+  const netForm = $("netForm");
+  if (netForm) {
+    const modeSel = netForm.elements.mode;
+    modeSel.onchange = () => {
+      $("wattOpts").hidden = modeSel.value !== "watt";
+    };
+    netForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const v = Object.fromEntries(new FormData(netForm));
+      const submitBtn = e.submitter || netForm.querySelector('button[type="submit"]');
+      submitBtn.disabled = true;
+      clearModalError();
+      try {
+        sourceNetworkCache = await api(
+          "steam/network",
+          {
+            mode: v.mode,
+            customIps: (v.customIps || "").trim(),
+            fragment: !!v.fragment,
+            cnHeader: !!v.cnHeader,
+          },
+          "PUT",
+        );
+        if (data?.market) data.market.network = sourceNetworkCache;
+        message("Steam 加速设置已生效");
+        showSource("network");
+      } catch (err) {
+        message(err.message, true);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    };
+    $("netReset").onclick = async () => {
+      if (!(await askConfirm("清除网页保存的加速设置，恢复环境变量默认？", { title: "恢复默认设置" })))
+        return;
+      try {
+        sourceNetworkCache = await api("steam/network", { reset: true }, "PUT");
+        if (data?.market) data.market.network = sourceNetworkCache;
+        sourceNetworkTest = null;
+        message("已恢复环境变量默认");
+        showSource("network");
+      } catch (err) {
+        message(err.message, true);
+      }
+    };
+    $("netTest").onclick = async () => {
+      const btnEl = $("netTest");
+      btnEl.disabled = true;
+      btnEl.textContent = "测试中…";
+      $("netTestResult").innerHTML = '<div class="sub-panel empty">正在测速 Akamai 节点并验证 Steam 订单簿连接…</div>';
+      clearModalError();
+      try {
+        sourceNetworkTest = await api("steam/test", {});
+        if ($("netTestResult"))
+          $("netTestResult").innerHTML = renderNetworkTestBox(sourceNetworkTest);
+      } catch (err) {
+        if ($("netTestResult")) $("netTestResult").innerHTML = "";
+        message(err.message, true);
+      } finally {
+        btnEl.disabled = false;
+        btnEl.textContent = "测速与连接测试";
+      }
+    };
+  }
+}
+function showSource(tab = sourceTab) {
+  sourceTab = tab;
+  const s = data.source,
+    d = s.day,
+    net = sourceNetworkCache || data.market?.network || {};
+  const sampleCount = data.items.filter((i) => observations(i).length).length;
+  const statusCls = !s.configured
+    ? "pill-muted"
+    : s.paused
+      ? "pill-warn"
+      : s.failures
+        ? "pill-danger"
+        : "pill-good";
+  const tabs = [
+    ["overview", "概览"],
+    ["samples", "原始观察 (" + sampleCount + ")"],
+    ["runs", "采集记录 (" + s.runs.length + ")"],
+    ["alerts", "站内提醒 (" + s.alerts.length + ")"],
+    ["network", "连接与加速"],
+  ];
+  const hero =
+    '<section class="source-hero">' +
+    '<div class="source-hero-main">' +
+    '<div class="source-badges">' +
+    '<span class="pill ' +
+    statusCls +
+    '"><i class="status-dot"></i>' +
+    esc(sourceLabel()) +
+    "</span>" +
+    '<span class="pill ' +
+    (s.configured ? "pill-blue" : "pill-warn") +
+    '">密钥' +
+    (s.configured ? "已配置" : "未配置") +
+    "</span>" +
+    "</div>" +
+    '<small>' +
+    (s.configured
+      ? "最近成功 " +
+        local(s.last) +
+        " · " +
+        (s.paused ? esc(s.paused) : "下次计划 " + local(s.next)) +
+        " · 每 " +
+        s.interval / 60 +
+        " 分钟采集"
+      : "未配置 SteamDT 密钥时，仍可使用 Steam 直查与加速功能") +
+    "</small></div>" +
+    '<div class="actions">' +
+    btn("采集设置", "preferences") +
+    btn("48h 验证", "validation") +
+    (s.configured ? btn("立即采集", "poll", "", "primary") : "") +
+    "</div></section>";
+  const tabBar =
+    '<div class="tab-bar" role="tablist">' +
+    tabs
+      .map(
+        ([k, lbl]) =>
+          '<button type="button" role="tab" data-stab="' +
+          k +
+          '" class="tab-btn' +
+          (sourceTab === k ? " active" : "") +
+          '" aria-selected="' +
+          (sourceTab === k) +
+          '">' +
+          lbl +
+          "</button>",
+      )
+      .join("") +
+    "</div>";
+  let content = "";
+  if (sourceTab === "network") {
+    content = renderSourceNetwork(net);
+  } else if (!s.configured && sourceTab !== "alerts") {
+    content =
+      '<div class="empty">尚未配置 SteamDT 密钥。点击上方「采集设置」添加密钥，或切换到「连接与加速」配置内置 DNS 直连 Steam。</div>';
+  } else if (sourceTab === "overview") {
+    content = renderSourceOverview(s, d, net);
+  } else if (sourceTab === "samples") {
+    content = renderSourceSamples();
+  } else if (sourceTab === "runs") {
+    content = renderSourceRuns(s);
+  } else if (sourceTab === "alerts") {
+    content = renderSourceAlerts(s);
+  }
+  show("行情源管理", hero + tabBar + '<div class="tab-panel">' + content + "</div>", {
+    size: "lg",
+    sub: "SteamDT 采样状态 · Steam 直连加速与诊断",
+  });
+  bindSourceHandlers(s);
 }
 let checking = false;
 async function checkUpdate() {
@@ -1656,7 +2123,8 @@ async function checkUpdate() {
     !data ||
     document.hidden ||
     $("modal").open ||
-    $("drawer").open
+    $("drawer").open ||
+    $("confirmModal").open
   )
     return;
   checking = true;
@@ -1951,14 +2419,12 @@ function reviewCards(r) {
       )
       .join("") +
     "</section>" +
-    '<div class="row"><h2>信号记录</h2>' +
-    btn("导出复盘 CSV", "exportReview") +
-    "</div>" +
+    '<div class="row"><h2>信号记录</h2></div>' +
     (r.signals.length
       ? '<div class="signal-list">' +
         r.signals.map(reviewEntry).join("") +
         "</div>"
-      : "<p>期间没有真实信号。CSV 演示数据不会生成信号。</p>")
+      : "<p>期间没有真实信号。</p>")
   );
 }
 async function loadReview() {
@@ -2015,70 +2481,6 @@ function reviewForm(s) {
   );
   $("entry").elements.result.value = s.result || "已核价";
 }
-function exportReview() {
-  const r = reviewData;
-  if (!r || (masked && !confirm("导出包含实际金额，继续？"))) return;
-  const rows = [
-    [
-      "起始时间（上海）",
-      "截止时间（不含）",
-      "信号编号",
-      "商品",
-      "平台",
-      "信号时间",
-      "当日首条",
-      "规则版本",
-      "当时目标基点",
-      "含费分",
-      "净到分",
-      "信号折数",
-      "到期时间",
-      "模拟状态",
-      "模拟源时间",
-      "采集时间",
-      "模拟净到分",
-      "模拟折数",
-      "核价时间",
-      "核价结果",
-      "试算数量",
-      "试算总额分",
-      "关联批次",
-    ],
-  ];
-  for (const s of r.signals) {
-    const b = s.snapshot.best;
-    rows.push([
-      reviewTime(r.from),
-      reviewTime(r.to),
-      s.id,
-      s.name,
-      b.platform,
-      reviewTime(s.at),
-      s.first ? "是" : "否",
-      s.snapshot.version || 1,
-      s.snapshot.target,
-      b.cost,
-      b.net,
-      b.ratio,
-      reviewTime(s.due),
-      s.state,
-      reviewTime(s.first && s.sourceAt),
-      reviewTime(s.first && s.fetchedAt),
-      s.first ? (s.net ?? "") : "",
-      s.first ? (s.discount ?? "") : "",
-      reviewTime(s.checked),
-      s.result || "",
-      s.qty || "",
-      s.total || "",
-      data.lots
-        .filter((l) => l.signal === s.id)
-        .map((l) => l.id)
-        .join("|"),
-    ]);
-  }
-  saveCsv(rows, "review-" + reportPeriod + ".csv");
-}
-
 function correctCost(id) {
   const l = data.lots.find((x) => x.id === id);
   form(
@@ -2118,73 +2520,78 @@ const kinds = {
 async function notifications() {
   const s = await api("notifications/log");
   const external = s.channels.some((c) => c.verified && c.active && c.allowed);
-  show(
-    "通知与渠道",
-    '<div class="row"><b class="good">站内通知已开启</b><button id="reloadChannels">刷新状态</button></div><p class="warn">' +
-      (external ? "已启用本人确认的外部渠道" : "外部提醒不可用") +
-      "</p><p>" +
-      esc(s.warning) +
-      "</p>" +
-      btn("管理通知渠道", "manageChannels") +
-      (s.error ? '<p class="warn">' + esc(s.error) + "</p>" : "") +
-      (s.channels.length
-        ? s.channels
-            .map(
-              (c, n) =>
-                '<section class="line"><div class="row"><b>' +
-                kinds[c.kind] +
-                " · " +
-                esc(c.id) +
-                "</b><span>" +
-                esc(c.state) +
-                "</span></div><p>" +
-                esc(c.mask) +
-                " · " +
-                (c.active
-                  ? "已订阅"
-                  : c.allowed
-                    ? "未启用订阅"
-                    : "文件中关闭，仅限测试") +
-                "</p><p>最近接受 " +
-                local(c.last) +
-                '</p><div class="actions" data-channel="' +
-                n +
-                '"><button data-op="test">发送测试</button>' +
-                (c.state === "平台已接受"
-                  ? '<button class="primary" data-op="confirm">本人已收到</button>'
-                  : "") +
-                '<button data-op="routes">订阅与顺序</button>' +
-                (c.verified
-                  ? '<button data-op="revoke">撤销验证</button>'
-                  : "") +
-                "</div></section>",
+      show(
+        "通知与渠道",
+        '<div class="stack">' +
+          '<div class="info-banner"><div class="row"><div class="actions"><span class="pill pill-good"><i class="status-dot"></i>站内通知已开启</span><span class="pill ' +
+          (external ? "pill-blue" : "pill-muted") +
+          '">' +
+          (external ? "外部渠道已启用" : "仅站内提醒") +
+          '</span></div><div class="actions">' +
+          btn("管理通知渠道", "manageChannels") +
+          '<button id="reloadChannels">刷新状态</button></div></div><small>' +
+          esc(s.warning) +
+          "</small></div>" +
+          (s.error ? '<p class="warn">' + esc(s.error) + "</p>" : "") +
+          (s.channels.length
+            ? s.channels
+                .map(
+                  (c, n) =>
+                    '<section class="sub-panel"><div class="row"><div><b>' +
+                    kinds[c.kind] +
+                    " · " +
+                    esc(c.id) +
+                    "</b><small>" +
+                    esc(c.mask) +
+                    " · 最近接受 " +
+                    local(c.last) +
+                    '</small></div><div class="actions"><span class="pill ' +
+                    (c.active ? "pill-good" : "pill-muted") +
+                    '">' +
+                    (c.active
+                      ? "已订阅"
+                      : c.allowed
+                        ? "未启用"
+                        : "仅限测试") +
+                    '</span><span class="pill pill-blue">' +
+                    esc(c.state) +
+                    '</span></div></div><div class="actions" data-channel="' +
+                    n +
+                    '"><button data-op="test" class="btn-sm">发送测试</button>' +
+                    (c.state === "平台已接受"
+                      ? '<button class="primary btn-sm" data-op="confirm">本人已收到</button>'
+                      : "") +
+                    '<button data-op="routes" class="btn-sm">订阅与顺序</button>' +
+                    (c.verified
+                      ? '<button data-op="revoke" class="btn-sm">撤销验证</button>'
+                      : "") +
+                    "</div></section>",
+                )
+                .join("")
+            : '<div class="empty">尚未配置外部渠道，点击上方「管理通知渠道」添加。</div>') +
+          '<section class="sub-panel"><h3>通知记录</h3>' +
+          (s.logs
+            .map((l) =>
+              row(
+                "<b>" +
+                  esc(l.title) +
+                  "</b><small>" +
+                  local(l.at) +
+                  " · " +
+                  esc(l.channel || "站内") +
+                  "</small><p>" +
+                  esc(masked && l.kind !== "test" ? "正文已隐藏" : l.text) +
+                  "</p>",
+                '<span class="pill pill-muted">' +
+                  esc(l.state || "已记录") +
+                  (l.state === "等待" ? " · " + local(l.next) : "") +
+                  "</span>",
+              ),
             )
-            .join("")
-        : '<div class="empty">尚未配置外部渠道<br>请在「更多 → 管理通知渠道」添加。</div>') +
-      '<section class="line"><h2>通知记录</h2>' +
-      (s.logs
-        .map((l) =>
-          row(
-            "<b>" +
-              esc(l.title) +
-              "</b><small>" +
-              local(l.at) +
-              " · " +
-              esc(l.channel || "站内") +
-              "</small><p>" +
-              esc(masked && l.kind !== "test" ? "正文已隐藏" : l.text) +
-              "</p>",
-            "<div>" +
-              esc(l.state || "已记录") +
-              (l.state === "等待"
-                ? "<small>下次尝试 " + local(l.next) + "</small>"
-                : "") +
-              "</div>",
-          ),
-        )
-        .join("") || "<p>暂无通知</p>") +
-      "</section>",
-  );
+            .join("") || '<p class="muted">暂无通知</p>') +
+          "</section></div>",
+        { size: "lg", sub: "站内通知与外部推送渠道状态" },
+      );
   $("reloadChannels").onclick = () =>
     notifications().catch((e) => message(e.message));
   for (const b of $("body").querySelectorAll("[data-op]"))
@@ -2197,7 +2604,7 @@ async function notifications() {
         confirm: "请确认本人已在该目标收到本次测试消息。",
         revoke: "撤销验证并取消该渠道待发通知？",
       }[op];
-      if (!confirm(c.id + " · " + c.mask + "\n" + prompt)) return;
+      if (!(await askConfirm(c.id + " · " + c.mask + "\n" + prompt, { title: "确认通知操作", danger: op === "revoke" }))) return;
       b.disabled = true;
       try {
         await api("notifications/" + op, {
@@ -2209,7 +2616,7 @@ async function notifications() {
         if (op === "test")
           message("测试已入队。请稍后刷新状态并核对实际收件。");
       } catch (e) {
-        message(e.message);
+        message(e.message, true);
         b.disabled = false;
       }
     };
@@ -2220,14 +2627,14 @@ function routeForm(c, policy) {
   );
   show(
     "订阅与顺序",
-    '<form class="form" id="routing"><p>' +
+    '<form class="form" id="routing"><div class="info-banner"><b>' +
       esc(c.id) +
-      " · " +
+      "</b><small>" +
       esc(c.mask) +
-      '</p><label class="toggle"><input name="active" type="checkbox" ' +
+      '</small></div><label class="toggle"><input name="active" type="checkbox" ' +
       (c.active ? "checked " : "") +
       (c.verified && c.allowed ? "" : "disabled") +
-      '>启用日常通知</label><p>渠道可用且本人确认后才可开启。群组仅允许折扣消息。保存会取消该渠道旧任务。</p><div class="actions">' +
+      '>启用日常通知</label><small class="muted">渠道可用且本人确认后才可开启。群组仅允许折扣消息。保存会取消该渠道旧任务。</small><div class="actions">' +
       events
         .map(
           ([k, title]) =>
@@ -2240,7 +2647,7 @@ function routeForm(c, policy) {
             "</label>",
         )
         .join("") +
-      "</div>" +
+      '</div><div class="form-grid">' +
       select(
         "全局策略",
         "policy",
@@ -2267,8 +2674,12 @@ function routeForm(c, policy) {
         "number",
         'min="0" max="23" required',
       ) +
-      '<button class="primary">保存订阅</button></form>',
+      '</div><div class="modal-foot inline-foot">' +
+      '<button type="button" id="routeCancel">返回</button>' +
+      '<button class="primary">保存订阅</button></div></form>',
+    { size: "md", onBack: () => notifications() },
   );
+  $("routeCancel").onclick = () => notifications();
   const f = $("routing");
   f.elements.policy.value = policy;
   f.onsubmit = async (e) => {
@@ -2303,7 +2714,7 @@ function analysisForm() {
     host = $("analytics");
   const dates = local(current()).slice(0, 10);
   host.innerHTML =
-    '<div class="row"><h2>长期分析</h2><div class="actions"><button id="quickReview">七折观察 ↓</button><button data-act="analysisCsv">导出分析 CSV</button></div></div><form id="analysisFilters" class="actions">' +
+    '<div class="row"><h2>长期分析</h2><div class="actions"><button id="quickReview">七折观察 ↓</button></div></div><form id="analysisFilters" class="actions">' +
     select(
       "区间",
       "range",
@@ -2520,90 +2931,6 @@ async function loadAnalysis() {
     if (seq === analysisRequest) box.textContent = e.message;
   }
 }
-function exportAnalysis() {
-  const r = analysisData,
-    f = analysisFilters;
-  if (!r || (masked && !confirm("导出包含实际金额，继续？"))) return;
-  const rows = [
-    [
-      "起始日",
-      "截止日",
-      "时区",
-      "品类",
-      "商品",
-      "平台",
-      "月份",
-      "支出分",
-      "到账分",
-      "购入批次期末未售成本分",
-      "结清批次",
-      "结清成本分",
-      "结清净到分",
-      "综合折数",
-      "七折批次",
-      "持有中位天数",
-    ],
-  ];
-  for (const m of r.ledger.months)
-    rows.push([
-      r.from,
-      r.to,
-      "Asia/Shanghai",
-      f.category || "全部",
-      item(f.item)?.name || "全部",
-      f.platform || "全部",
-      m.month,
-      m.spent,
-      m.paid,
-      m.remaining,
-      m.closed,
-      m.cost,
-      m.net,
-      m.ratio ?? "",
-      m.hits,
-      m.days ?? "",
-    ]);
-  rows.push(
-    [],
-    ["信号样本", "成熟", "有效", "七折达标"],
-    [
-      r.simulation.count,
-      r.simulation.mature,
-      r.simulation.valid,
-      r.simulation.hits,
-    ],
-    [],
-    [
-      "月份",
-      "商品",
-      "平台",
-      "应采",
-      "双侧",
-      "核费",
-      "有效天",
-      "七折天",
-      "每日中位折数的中位数",
-      "共同样本",
-      "最低价计次",
-    ],
-  );
-  for (const m of r.months)
-    rows.push([
-      m.month,
-      item(m.item).name,
-      m.platform,
-      m.stats.expected,
-      m.stats.paired,
-      m.stats.priced,
-      m.stats.days,
-      m.stats.seven,
-      m.stats.median ?? "",
-      m.stats.common,
-      m.stats.wins,
-    ]);
-  saveCsv(rows, "analysis-" + r.to + ".csv");
-}
-
 const remoteHttp =
   location.protocol === "http:" &&
   !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
@@ -2611,7 +2938,7 @@ const secretNote =
   "<small>网页录入的凭据以明文保存在数据库及备份中，保存后不回显。" +
   (remoteHttp ? "当前 HTTP 连接未加密。" : "") +
   "</small>";
-async function sourcePreferences() {
+async function sourcePreferences(onBack = null) {
   const s = await api("preferences");
   const keyStatus = s.webKey
     ? "已使用网页密钥"
@@ -2620,9 +2947,11 @@ async function sourcePreferences() {
       : "尚未配置密钥";
   form(
     "SteamDT 采集设置",
-    "<p>" +
+    '<div class="info-banner"><div class="row"><span class="pill ' +
+      (s.configured ? "pill-good" : "pill-warn") +
+      '">' +
       keyStatus +
-      " · 留空保留当前密钥</p>" +
+      "</span><small>留空保留当前密钥</small></div></div>" +
       input(
         "新密钥",
         "key",
@@ -2634,6 +2963,7 @@ async function sourcePreferences() {
       '<label class="check"><input name="automatic" type="checkbox"' +
       (s.automatic ? " checked" : "") +
       ">开启自动采集</label>" +
+      '<div class="form-grid">' +
       input(
         "自动采集周期（分钟）",
         "minutes",
@@ -2648,8 +2978,9 @@ async function sourcePreferences() {
         "number",
         'required min="60" max="86400"',
       ) +
+      "</div>" +
       "<small>实际周期取两者中的较长时间。接口限流期间仍需等待。</small>" +
-      "<h3>单件买入手续费</h3><small>普通买入默认额外费用为 0 分，不计卖家、充值和提现费用。如有支付渠道加价，请填单件实际费用。留空不参与折扣计算。</small>" +
+      '<section class="sub-panel"><h3>单件买入手续费</h3><small>普通买入默认额外费用为 0 分，不计卖家、充值和提现费用。留空不参与折扣计算。</small><div class="form-grid-3">' +
       ["BUFF", "悠悠有品", "C5"]
         .map((label, i) =>
           input(
@@ -2661,10 +2992,11 @@ async function sourcePreferences() {
           ),
         )
         .join("") +
+      "</div></section>" +
       '<label class="check"><input name="verified" type="checkbox"' +
       (s.verified ? " checked" : "") +
       ">已核实人民币买价和买费（自定义非零买费时勾选）</label>" +
-      '<button type="button" id="resetSource">恢复文件和环境变量设置</button>',
+      '<div><button type="button" id="resetSource">恢复文件和环境变量设置</button></div>',
     "保存采集设置",
     (v) =>
       api(
@@ -2679,20 +3011,33 @@ async function sourcePreferences() {
         },
         "PUT",
       ),
+    { size: "md", sub: "API 密钥、周期与买入附加费用", onBack },
   );
   $("resetSource").onclick = async () => {
-    if (!confirm("清除网页密钥、采集周期和手续费设置，恢复部署配置？")) return;
+    if (
+      !(await askConfirm("清除网页密钥、采集周期和手续费设置，恢复部署配置？", {
+        title: "恢复部署配置",
+        danger: true,
+      }))
+    )
+      return;
     try {
       await api("preferences", { reset: true }, "PUT");
-      $("modal").close();
       await refresh();
+      if (onBack) onBack();
+      else $("modal").close();
       message("已恢复部署配置");
     } catch (e) {
-      message(e.message);
+      message(e.message, true);
     }
   };
 }
 const channelFields = {
+  qq_official: [
+    ["app", "AppID（QQ 开放平台）", "text"],
+    ["secret", "AppSecret / BotSecret", "password"],
+    ["target", "目标 openid（可留空，通过 Webhook 捕获）", "text"],
+  ],
   bark: [["url", "完整 Bark HTTPS 地址", "password"]],
   webhook: [["url", "Webhook HTTPS 地址", "password"]],
   telegram: [
@@ -2713,39 +3058,187 @@ const channelFields = {
     ["target", "用户或群号", "number"],
   ],
 };
+const qqGuideHtml =
+  '<details class="sub-panel collapsible">' +
+  '<summary><div class="obs-summary"><b>QQ 官方机器人 Webhook 教程与官方链接</b><span class="pill pill-blue">自动捕获 openid</span></div></summary>' +
+  '<div class="stack">' +
+  '<ol class="guide-steps">' +
+  '<li>登录 ' + link("QQ 开放平台", "https://q.qq.com/") + ' 创建机器人，在「开发设置」复制 <b>AppID</b> 和 <b>AppSecret</b>，并将出口 IP 加入白名单。</li>' +
+  '<li>在本页点「添加渠道 → QQ 官方机器人」，填入 AppID 与 AppSecret（<code>openid</code> 可先留空）并保存。</li>' +
+  '<li>通过公网 HTTPS 反代暴露下方回调地址 <code>https://你的域名/api/webhooks/qq/渠道编号</code>（支持 80/443/8080/8443 端口），填入 QQ 开放平台「回调配置」。保存时会自动通过 <b>op: 13 Ed25519 验证</b>。</li>' +
+  '<li>订阅 <code>C2C_MESSAGE_CREATE</code>（单聊）或 <code>GROUP_AT_MESSAGE_CREATE</code>（群 @），给机器人发一条消息。</li>' +
+  '<li>回到本页刷新「已捕获的 openid」并点 <b>一键绑定</b>，再到「通知与渠道」发送测试消息确认收件。</li>' +
+  '</ol>' +
+  '<div class="actions">' +
+  link("官方开发文档", "https://bot.q.qq.com/wiki/") +
+  link("AccessToken 说明", "https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/access-token.html") +
+  link("Webhook 签名文档", "https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html") +
+  link("消息发送 API", "https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/send-receive/send.html") +
+  '</div>' +
+  '<small class="muted">回调端点仅使用 Ed25519 验签放行（参考 qqbot_push.py），无需登录 Cookie；未配置公网 HTTPS 时，也可手动填写已知的 openid。</small>' +
+  '</div></details>';
 async function manageChannels() {
-  const { channels } = await api("preferences");
+  const [{ channels }, capturedRes] = await Promise.all([
+    api("preferences"),
+    api("notifications/qq-official/captured").catch(() => ({ items: [] })),
+  ]);
+  const qqChannels = channels.filter((c) => c.kind === "qq_official");
+  const captured = capturedRes.items || [];
+  const callbackSection = qqChannels.length
+    ? '<section class="sub-panel"><div class="row"><h3>QQ 官方机器人 Webhook 回调</h3><div class="actions"><button type="button" id="refreshQqCap" class="btn-sm">刷新捕获</button>' +
+      (captured.length ? '<button type="button" id="clearQqCap" class="btn-sm">清空</button>' : "") +
+      "</div></div>" +
+      qqChannels
+        .map((c) => {
+          const whUrl = location.origin + "/api/webhooks/qq/" + encodeURIComponent(c.id);
+          return row(
+            "<b>" + esc(c.id) + '</b><small class="mono">' + esc(whUrl) + "</small>",
+            '<button type="button" class="btn-sm" data-copy-wh="' + esc(whUrl) + '">复制回调</button>',
+          );
+        })
+        .join("") +
+      (captured.length
+        ? '<div class="stack" style="margin-top:8px">' +
+          captured
+            .map(
+              (x, idx) =>
+                row(
+                  '<span class="pill pill-muted">' +
+                    (x.kind === "groups" ? "群聊" : "单聊") +
+                    '</span> <b class="mono">' +
+                    esc(x.openid) +
+                    "</b><small>" +
+                    esc(x.channelId) +
+                    " · " +
+                    esc(x.event) +
+                    " · " +
+                    local(x.at) +
+                    "</small>",
+                  '<button type="button" class="btn-sm primary" data-bind-qq="' + idx + '">一键绑定</button>',
+                ),
+            )
+            .join("") +
+          "</div>"
+        : '<small class="muted">暂未捕获到 openid。配置好回调地址后给机器人发一条消息，再点「刷新捕获」。</small>') +
+      "</section>"
+    : "";
   show(
     "管理通知渠道",
-    "<p>网页渠道可在这里替换或删除。文件渠道仍在部署目录管理。</p>" +
-      channels
-        .map((c, i) =>
-          row(
-            esc(c.id) + " · " + esc(c.kind),
-            '<div class="actions"><button data-edit="' +
-              i +
-              '">替换</button><button data-remove="' +
-              i +
-              '">删除</button></div>',
-          ),
-        )
-        .join("") +
-      '<div class="actions"><button class="primary" id="newChannel">添加渠道</button>' +
+    '<div class="stack"><div class="info-banner"><small>网页渠道可在这里替换或删除；部署目录中的文件渠道不受影响。</small></div>' +
+      (channels.length
+        ? '<div class="sub-panel">' +
+          channels
+            .map((c, i) =>
+              row(
+                "<b>" + esc(c.id) + '</b> <span class="pill pill-muted">' + esc(kinds[c.kind] || c.kind) + "</span>",
+                '<div class="actions"><button data-test-ch="' +
+                  i +
+                  '" class="btn-sm">测试</button><button data-edit="' +
+                  i +
+                  '" class="btn-sm">替换</button><button data-remove="' +
+                  i +
+                  '" class="btn-sm">删除</button></div>',
+              ),
+            )
+            .join("") +
+          "</div>"
+        : '<div class="empty">还没有添加网页渠道</div>') +
+      '<div id="channelListTest" hidden></div>' +
+      callbackSection +
+      qqGuideHtml +
+      '<div class="modal-foot inline-foot">' +
       btn("测试与订阅", "notifications") +
-      "</div>",
+      '<button class="primary" id="newChannel">添加渠道</button>' +
+      "</div></div>",
+    { size: "lg", sub: "QQ 官方机器人 / Bark / Webhook / Telegram / SMTP / OneBot" },
   );
   $("newChannel").onclick = () => channelForm();
+  if ($("refreshQqCap")) $("refreshQqCap").onclick = () => manageChannels();
+  if ($("clearQqCap"))
+    $("clearQqCap").onclick = async () => {
+      if (!(await askConfirm("清空已捕获的 openid 记录？", { title: "清空捕获记录" }))) return;
+      await api("notifications/qq-official/clear", {});
+      await manageChannels();
+    };
+  for (const b of $("body").querySelectorAll("[data-copy-wh]"))
+    b.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(b.dataset.copyWh);
+        message("已复制 Webhook 回调地址");
+      } catch {
+        show(
+          "复制回调地址",
+          '<input readonly value="' + esc(b.dataset.copyWh) + '" id="copyFallback">',
+          { size: "sm" },
+        );
+        $("copyFallback")?.select();
+      }
+    };
+  for (const b of $("body").querySelectorAll("[data-bind-qq]"))
+    b.onclick = async () => {
+      const x = captured[+b.dataset.bindQq];
+      if (
+        !(await askConfirm(
+          "将 openid「" + x.openid + "」（" + (x.kind === "groups" ? "群聊" : "单聊") + "）绑定到渠道「" + x.channelId + "」？",
+          { title: "绑定 openid" },
+        ))
+      )
+        return;
+      try {
+        await api("notifications/qq-official/bind", x);
+        message("已绑定 openid，请前往「通知与渠道」发送测试");
+        await manageChannels();
+      } catch (e) {
+        message(e.message, true);
+      }
+    };
+  for (const b of $("body").querySelectorAll("[data-test-ch]"))
+    b.onclick = async () => {
+      const { id } = channels[b.dataset.testCh];
+      const box = $("channelListTest");
+      b.disabled = true;
+      const oldText = b.textContent;
+      b.textContent = "测试中…";
+      box.hidden = false;
+      box.className = "sub-panel muted";
+      box.textContent = "正在测试渠道「" + id + "」…";
+      try {
+        const r = await api("preferences/channel/test", { id });
+        box.className = "sub-panel " + (r.ok ? "ok-panel" : "warn-panel");
+        box.innerHTML =
+          '<div class="row"><span class="pill ' +
+          (r.ok ? "pill-good" : "pill-danger") +
+          '">' +
+          (r.ok ? "✓ 配置正确" : "✕ 测试失败") +
+          "</span><small>" +
+          esc(id) +
+          " · " +
+          r.latencyMs +
+          " ms</small></div><small>" +
+          esc(r.message) +
+          "</small>";
+      } catch (e) {
+        box.className = "sub-panel warn-panel";
+        box.innerHTML =
+          '<div class="row"><span class="pill pill-danger">✕ 请求失败</span></div><small>' +
+          esc(e.message) +
+          "</small>";
+      } finally {
+        b.disabled = false;
+        b.textContent = oldText;
+      }
+    };
   for (const b of $("body").querySelectorAll("[data-edit]"))
     b.onclick = () => channelForm(channels[b.dataset.edit]);
   for (const b of $("body").querySelectorAll("[data-remove]"))
     b.onclick = async () => {
       const { id } = channels[b.dataset.remove];
-      if (!confirm("删除渠道 " + id + " 并取消其等待中的通知？")) return;
+      if (!(await askConfirm("删除渠道 " + id + " 并取消其等待中的通知？", { title: "删除通知渠道", danger: true }))) return;
       try {
         await api("preferences/channel", { id, remove: true }, "PUT");
         await manageChannels();
       } catch (e) {
-        message(e.message);
+        message(e.message, true);
       }
     };
 }
@@ -2767,6 +3260,7 @@ function channelForm(old) {
             option(
               k,
               {
+                qq_official: "QQ 官方机器人（Webhook）",
                 bark: "Bark",
                 webhook: "Webhook",
                 telegram: "Telegram",
@@ -2778,8 +3272,10 @@ function channelForm(old) {
           .join(""),
       ) +
       '<div id="channelParams" class="form"></div>' +
+      '<div id="channelFormTest" hidden></div>' +
       secretNote +
-      "<small>保存后到「通知与渠道」测试并确认收件，再启用订阅。更换凭据会取消旧任务并重置验证。</small>",
+      '<div class="actions"><button type="button" id="testChannelDraft" class="btn-sm">测试当前配置</button><small class="muted">不保存也可先验证凭据与连通性（不会暂停已有订阅）。</small></div>' +
+      "<small>保存后到「通知与渠道」确认收件并开启订阅。更换凭据会取消旧任务并重置验证。</small>",
     "保存渠道",
     (v) => {
       const { id, kind, target_type, ...data } = v;
@@ -2788,7 +3284,7 @@ function channelForm(old) {
           data[k] = Number(data[k]);
           if (!Number.isSafeInteger(data[k])) throw Error("请输入有效整数");
         }
-        if (data[k] === "") delete data[k];
+        if (data[k] === "" && !(kind === "qq_official" && k === "target")) delete data[k];
       }
       return api(
         "preferences/channel",
@@ -2796,9 +3292,10 @@ function channelForm(old) {
         "PUT",
       );
     },
+    { size: "md", onBack: () => manageChannels() },
   );
   const kind = $("entry").elements.kind;
-  kind.value = old?.kind || "bark";
+  kind.value = old?.kind || "qq_official";
   kind.onchange = () => {
     $("channelParams").innerHTML =
       channelFields[kind.value]
@@ -2809,19 +3306,82 @@ function channelForm(old) {
             value,
             type,
             'autocomplete="new-password" ' +
-              (kind.value === "onebot" && k === "token" ? "" : "required"),
+              ((kind.value === "onebot" && k === "token") ||
+              (kind.value === "qq_official" && k === "target")
+                ? ""
+                : "required"),
           ),
         )
         .join("") +
-      (kind.value === "onebot"
+      (kind.value === "onebot" || kind.value === "qq_official"
         ? select(
             "接收目标",
             "target_type",
-            option("users", "个人") + option("groups", "群组"),
+            option("users", "个人 / 单聊") + option("groups", "群组 / 群聊"),
           )
+        : "") +
+      (kind.value === "qq_official"
+        ? '<div class="info-banner"><small>AppID 与 AppSecret 在 ' +
+          link("QQ 开放平台", "https://q.qq.com/") +
+          " → 机器人 → 开发设置 获取。openid 可先留空，保存后在「管理通知渠道」复制回调地址完成 Webhook 验证与自动捕获。</small></div>"
         : "");
   };
   kind.onchange();
+  $("testChannelDraft").onclick = async () => {
+    const f = $("entry");
+    const box = $("channelFormTest");
+    const raw = Object.fromEntries(new FormData(f));
+    const { id, kind: k, target_type, ...payload } = raw;
+    try {
+      for (const [key, , type] of channelFields[k]) {
+        if (type === "number") {
+          payload[key] = Number(payload[key]);
+          if (!Number.isSafeInteger(payload[key])) throw Error("请输入有效整数");
+        }
+        if (payload[key] === "" && !(k === "qq_official" && key === "target"))
+          delete payload[key];
+      }
+    } catch (err) {
+      box.hidden = false;
+      box.className = "sub-panel warn-panel";
+      box.textContent = err.message;
+      return;
+    }
+    const btnEl = $("testChannelDraft");
+    btnEl.disabled = true;
+    btnEl.textContent = "测试中…";
+    box.hidden = false;
+    box.className = "sub-panel muted";
+    box.textContent = "正在验证配置并测试连通性…";
+    try {
+      const r = await api("preferences/channel/test", {
+        id: (id || "draft-test").trim() || "draft-test",
+        kind: k,
+        target_type,
+        data: payload,
+      });
+      box.className = "sub-panel " + (r.ok ? "ok-panel" : "warn-panel");
+      box.innerHTML =
+        '<div class="row"><span class="pill ' +
+        (r.ok ? "pill-good" : "pill-danger") +
+        '">' +
+        (r.ok ? "✓ 配置正确" : "✕ 测试失败") +
+        "</span><small>" +
+        r.latencyMs +
+        " ms</small></div><small>" +
+        esc(r.message) +
+        "</small>";
+    } catch (err) {
+      box.className = "sub-panel warn-panel";
+      box.innerHTML =
+        '<div class="row"><span class="pill pill-danger">✕ 校验失败</span></div><small>' +
+        esc(err.message) +
+        "</small>";
+    } finally {
+      btnEl.disabled = false;
+      btnEl.textContent = "测试当前配置";
+    }
+  };
 }
 
 function welcome(step, settings) {
@@ -2858,7 +3418,7 @@ function welcome(step, settings) {
       submit("创建并继续");
   } else if (step === "source") {
     form.innerHTML =
-      "<p>通过 SteamDT 获取最新报价。没有密钥也可以先导入 CSV，稍后在「更多 → 采集设置」中接入。</p>" +
+      "<p>通过 SteamDT 获取最新报价。没有密钥也可以先跳过，稍后在「行情源 → 采集设置」中接入。</p>" +
       input(
         settings.configured ? "已配置密钥，留空保留原值" : "SteamDT API 密钥",
         "key",
@@ -2883,7 +3443,7 @@ function welcome(step, settings) {
       submit("保存并继续") +
       (settings.configured
         ? ""
-        : '<button type="submit" name="csv" formnovalidate>暂不接入，先用 CSV</button>');
+        : '<button type="submit" name="skip" formnovalidate>暂不接入，稍后设置</button>');
   } else {
     const count = settings.channels.length;
     form.innerHTML =
@@ -2910,11 +3470,15 @@ function welcome(step, settings) {
     try {
       if (step === "admin") {
         if (v.password !== v.confirm) throw Error("两次密码不一致，请重新输入");
-        await api("setup", { password: v.password });
+        await api("setup", { password: v.password, remember: true });
         form.reset();
       } else if (step === "source") {
-        const skip = button?.name === "csv";
-        if (skip && v.key.trim() && !confirm("放弃刚输入的密钥并跳过采集？"))
+        const skip = button?.name === "skip";
+        if (
+          skip &&
+          v.key.trim() &&
+          !(await askConfirm("放弃刚输入的密钥并跳过采集设置？", { title: "跳过配置" }))
+        )
           return;
         await api(
           "preferences",

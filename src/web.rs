@@ -1,9 +1,8 @@
-use crate::{db, import, ledger, panel};
+use crate::{db, ledger, panel};
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
@@ -13,6 +12,7 @@ use axum::{
 use rand_core::{OsRng, RngCore};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     io::{Read, Write},
@@ -87,6 +87,22 @@ fn health() -> Result<()> {
     let mut buf = [0; 12];
     stream.read_exact(&mut buf)?;
     ensure!(&buf == b"HTTP/1.1 200", "服务不可用");
+    // Container-local diagnostics only. External provider outages must not fail liveness.
+    if let Ok(db) = Connection::open_with_flags(path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        && db.busy_timeout(Duration::from_millis(100)).is_ok()
+        && let Ok(summary) = db.query_row(
+            "SELECT count(distinct item),count(distinct case when bid>0 then item end),
+             count(distinct case when currency='JPY' and bid>0 then item end),
+             (select count(*) from market_volume where at>=?1),
+             (select count(*) from tracking t left join watch w on t.item=w.item where coalesce(w.enabled,1)=1),
+             coalesce(group_concat(distinct currency),'none')
+             FROM market_samples WHERE at>=?1 AND steam_at>=?1",
+            [now()-900],
+            |r| Ok(format!("Steam 15m: orderbook={} CNY={} from_JPY={} volumes={} enabled={} currencies={}",
+                r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?))
+        ) {
+            println!("{summary}");
+        }
     Ok(())
 }
 fn backup(dest: &str) -> Result<()> {
@@ -114,10 +130,15 @@ pub fn command(args: &[String]) -> Option<Result<()>> {
 }
 
 mod steam;
-struct Store {
+const SHORT_SESSION_SECONDS: i64 = 43200;
+const REMEMBER_SESSION_SECONDS: i64 = 30 * 86400;
+
+fn hash_token(raw: &str) -> String {
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
+}
+pub(crate) struct Store {
     source: crate::steamdt::Source,
-    db: Connection,
-    batch: Option<(String, i64, Vec<import::Quote>)>,
+    pub(crate) db: Connection,
 }
 type Job = Box<dyn FnOnce(&mut Store) + Send>;
 #[derive(Default)]
@@ -126,7 +147,7 @@ struct Auth {
     attempts: Vec<i64>,
 }
 #[derive(Clone)]
-struct App {
+pub(crate) struct App {
     lan: bool,
     steam: Arc<steam::Service>,
     poll: Arc<Semaphore>,
@@ -134,16 +155,19 @@ struct App {
     auth: Arc<Mutex<Auth>>,
     login: Arc<Semaphore>,
 }
-type Error = (StatusCode, String);
-type Reply = std::result::Result<Json<Value>, Error>;
+pub(crate) type Error = (StatusCode, String);
+pub(crate) type Reply = std::result::Result<Json<Value>, Error>;
 fn busy() -> Error {
     (StatusCode::SERVICE_UNAVAILABLE, "服务繁忙，请重试".into())
 }
 impl App {
-    async fn run(&self, f: impl FnOnce(&mut Store) -> Result<Value> + Send + 'static) -> Reply {
+    pub(crate) async fn run(
+        &self,
+        f: impl FnOnce(&mut Store) -> Result<Value> + Send + 'static,
+    ) -> Reply {
         self.execute(f).await.map(Json)
     }
-    async fn execute<T: Send + 'static>(
+    pub(crate) async fn execute<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
     ) -> std::result::Result<T, Error> {
@@ -175,9 +199,9 @@ impl App {
 fn cookie_name(lan: bool) -> &'static str {
     if lan { "radar-lan" } else { "__Host-radar" }
 }
-fn session_cookie(lan: bool, id: &str) -> String {
+fn session_cookie(lan: bool, id: &str, max_age: i64) -> String {
     let secure = if lan { "" } else { "; Secure" };
-    let age = if id.is_empty() { 0 } else { 43200 };
+    let age = if id.is_empty() { 0 } else { max_age.max(0) };
     format!(
         "{}={id}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age={age}",
         cookie_name(lan)
@@ -218,11 +242,12 @@ async fn local_only(
 }
 async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     {
+        let key = hash_token(cookie(req.headers(), app.lan));
         let a = app.auth.lock().unwrap();
         let Some((_, csrf, _, _)) = a
             .sessions
             .iter()
-            .find(|(id, _, until, _)| id == cookie(req.headers(), app.lan) && *until > now())
+            .find(|(id, _, until, _)| *id == key && *until > now())
         else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
@@ -283,23 +308,50 @@ async fn login(
     if !ok {
         return Err(denied());
     }
-    Ok(start_session(&app))
+    let remember = v["remember"].as_bool().unwrap_or(false);
+    start_session(&app, remember).await
 }
-fn start_session(app: &App) -> Response {
+async fn start_session(app: &App, remember: bool) -> std::result::Result<Response, Error> {
     let id = token();
-    let mut a = app.auth.lock().unwrap();
-    a.attempts.clear();
-    a.sessions.retain(|(_, _, t, _)| *t > now());
-    if a.sessions.len() >= 8 {
-        a.sessions.remove(0);
+    let id_hash = hash_token(&id);
+    let csrf = token();
+    let created = now();
+    let ttl = if remember {
+        REMEMBER_SESSION_SECONDS
+    } else {
+        SHORT_SESSION_SECONDS
+    };
+    let expires = created + ttl;
+    let db_hash = id_hash.clone();
+    let db_csrf = csrf.clone();
+    app.execute(move |s| {
+        s.db.execute("DELETE FROM sessions WHERE expires<=?", [created])?;
+        s.db.execute(
+            "INSERT INTO sessions(id_hash,csrf,expires,created,steam_id) VALUES(?,?,?,?,NULL)",
+            rusqlite::params![db_hash, db_csrf, expires, created],
+        )?;
+        s.db.execute(
+            "DELETE FROM sessions WHERE id_hash NOT IN (SELECT id_hash FROM sessions ORDER BY created DESC LIMIT 16)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await?;
+    {
+        let mut a = app.auth.lock().unwrap();
+        a.attempts.clear();
+        a.sessions.retain(|(_, _, t, _)| *t > created);
+        while a.sessions.len() >= 16 {
+            a.sessions.remove(0);
+        }
+        a.sessions
+            .push((id_hash, csrf, expires, Default::default()));
     }
-    a.sessions
-        .push((id.clone(), token(), now() + 43200, Default::default()));
-    (
-        [(header::SET_COOKIE, session_cookie(app.lan, &id))],
+    Ok((
+        [(header::SET_COOKIE, session_cookie(app.lan, &id, ttl))],
         Json(json!(true)),
     )
-        .into_response()
+        .into_response())
 }
 async fn initialize(
     State(app): State<App>,
@@ -324,16 +376,18 @@ async fn initialize(
         create_admin(&mut s.db, &hash)
     })
     .await?;
-    Ok(start_session(&app))
+    let remember = v["remember"].as_bool().unwrap_or(true);
+    start_session(&app, remember).await
 }
 async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Reply {
+    let key = hash_token(cookie(&headers, app.lan));
     let (csrf, steam_id) = app
         .auth
         .lock()
         .unwrap()
         .sessions
         .iter()
-        .find(|(id, _, _, _)| id == cookie(&headers, app.lan))
+        .find(|(id, _, _, _)| *id == key)
         .map(|(_, c, _, a)| (c.clone(), a.id.clone()))
         .ok_or_else(busy)?;
     let steam = app.steam.clone();
@@ -345,26 +399,6 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Reply {
         value["onboarding"] = json!(crate::preferences::onboarding(&s.db)?);
 
         Ok(value)
-    })
-    .await
-}
-async fn preview(State(app): State<App>, body: Bytes) -> Reply {
-    app.run(move |s| {
-        let (_, rows) = import::batch(&body)?;
-        let added = db::apply(&mut s.db, &rows, now(), false)?;
-        let id = token();
-        let result =
-            json!({"id":id,"added":added,"count":rows.len(),"rows":&rows[..rows.len().min(10)]});
-        s.batch = Some((id, now() + 600, rows));
-        Ok(result)
-    })
-    .await
-}
-async fn confirm(State(app): State<App>, Json(v): Json<Value>) -> Reply {
-    app.run(move |s| {
-        let (id, until, rows) = s.batch.as_ref().context("请重新预览")?;
-        ensure!(v["id"] == *id && now() < *until, "预览已失效，请重新上传");
-        Ok(json!({"added":db::apply(&mut s.db,rows,now(),true)?}))
     })
     .await
 }
@@ -411,29 +445,45 @@ async fn save_preferences(State(app): State<App>, Json(v): Json<Value>) -> Reply
 async fn serve() -> Result<()> {
     let db = open()?;
     let source = crate::preferences::source(&db)?;
+    let steam_network = crate::steam_accel::AccelConfig::load(&db)?;
+    let t = now();
+    db.execute("DELETE FROM sessions WHERE expires<=?", [t])?;
+    let loaded_sessions = {
+        let mut stmt = db.prepare(
+            "SELECT id_hash,csrf,expires,steam_id FROM sessions WHERE expires>? ORDER BY created DESC LIMIT 16",
+        )?;
+        stmt.query_map([t], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                steam::Account::from_id(r.get::<_, Option<String>>(3)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     db.execute("DELETE FROM live_items", [])?;
     crate::monitor::setup(&db)?;
     if source.configured() {
-        crate::review::initialize(&db, now(), source.interval)?;
+        crate::review::initialize(&db, t, source.interval)?;
     }
     crate::notify::sync(&db, &crate::preferences::channels(&db)?, true)?;
     let (tx, mut rx) = mpsc::channel::<Job>(32);
     let worker = std::thread::spawn(move || {
-        let mut store = Store {
-            db,
-            source,
-            batch: None,
-        };
+        let mut store = Store { db, source };
         while let Some(job) = rx.blocking_recv() {
             job(&mut store)
         }
     });
     let app = App {
         lan: env::var("LAN_HTTP").as_deref() == Ok("1"),
-        steam: Arc::new(steam::Service::new()?),
+        steam: Arc::new(steam::Service::new(steam_network)?),
         poll: Arc::new(Semaphore::new(1)),
         tx,
-        auth: Default::default(),
+        auth: Arc::new(Mutex::new(Auth {
+            sessions: loaded_sessions,
+            attempts: Vec::new(),
+        })),
         login: Arc::new(Semaphore::new(1)),
     };
     let volumes = tokio::spawn(steam::volumes(app.clone()));
@@ -459,9 +509,26 @@ async fn serve() -> Result<()> {
         .route("/steam/verify", post(steam::verify))
         .route("/steam/unlink", post(steam::unlink))
         .route("/steam/inventory", post(steam::inventory))
+        .route(
+            "/steam/network",
+            get(steam::get_network).put(steam::save_network),
+        )
+        .route("/steam/test", post(steam::test_network))
         .route("/analytics", get(analytics))
         .route("/lots/{id}/cost", patch(correction))
         .route("/notifications/qq-official/status", get(notify_status))
+        .route(
+            "/notifications/qq-official/captured",
+            get(crate::qq_webhook::get_captured),
+        )
+        .route(
+            "/notifications/qq-official/bind",
+            post(crate::qq_webhook::bind),
+        )
+        .route(
+            "/notifications/qq-official/clear",
+            post(crate::qq_webhook::clear),
+        )
         .route("/notifications/log", get(notify_status))
         .route("/notifications/qq-official/{action}", post(notify_action))
         .route(
@@ -492,11 +559,6 @@ async fn serve() -> Result<()> {
         .route("/dashboard", get(dashboard))
         .route("/opportunities", get(opportunities))
         .route("/items/{id}/history", get(history))
-        .route("/import/confirm", post(confirm))
-        .route(
-            "/import/preview",
-            post(preview).layer(DefaultBodyLimit::max(1024 * 1024)),
-        )
         .route("/lots", post(buy))
         .route("/lots/{id}/sales", post(sell))
         .route("/sales/{id}", patch(update))
@@ -530,16 +592,24 @@ async fn serve() -> Result<()> {
                     .await
             }),
         )
+        .route("/preferences/channel/test", post(test_channel))
         .route(
             "/logout",
             post(|State(app): State<App>, h: HeaderMap| async move {
+                let key = hash_token(cookie(&h, app.lan));
                 app.auth
                     .lock()
                     .unwrap()
                     .sessions
-                    .retain(|(id, _, _, _)| id != cookie(&h, app.lan));
+                    .retain(|(id, _, _, _)| *id != key);
+                let _ = app
+                    .execute(move |s| {
+                        s.db.execute("DELETE FROM sessions WHERE id_hash=?", [key])?;
+                        Ok(())
+                    })
+                    .await;
                 (
-                    [(header::SET_COOKIE, session_cookie(app.lan, ""))],
+                    [(header::SET_COOKIE, session_cookie(app.lan, "", 0))],
                     Json(json!(true)),
                 )
             }),
@@ -549,6 +619,10 @@ async fn serve() -> Result<()> {
         .nest("/api", api)
         .route("/api/login", post(login))
         .route("/api/setup", post(initialize))
+        .route(
+            "/api/webhooks/qq/{id}",
+            get(crate::qq_webhook::health).post(crate::qq_webhook::receive),
+        )
         .route(
             "/api/access",
             get(|State(app): State<App>| async move {
@@ -780,6 +854,25 @@ async fn correction(State(app): State<App>, Path(id): Path<i64>, Json(v): Json<V
     app.run(move |s| crate::analytics::correct(&mut s.db, id, &v, now()))
         .await
 }
+async fn test_channel(State(app): State<App>, Json(v): Json<Value>) -> Reply {
+    let channel = if v["data"].is_object() {
+        crate::channels::Channel::from_web(&v)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        let id = v["id"].as_str().unwrap_or("").trim().to_owned();
+        if id.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "缺少渠道编号".into()));
+        }
+        app.execute(move |s| {
+            let cfg = crate::preferences::channels(&s.db)?;
+            cfg.get(&id).cloned().context("未找到指定通知渠道")
+        })
+        .await?
+    };
+    let transport = crate::channels::Transport::new()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法初始化 HTTP 客户端".into()))?;
+    Ok(Json(transport.test_channel(&channel).await))
+}
 async fn notify_status(State(app): State<App>) -> Reply {
     app.run(|s| {
         let cfg = crate::preferences::channels(&s.db)?;
@@ -974,9 +1067,11 @@ fn reserve_storage_before_backup() {
 
 #[test]
 fn secure_and_lan_sessions_are_separate() {
-    assert!(session_cookie(false, "a").starts_with("__Host-radar=a;"));
-    assert!(session_cookie(false, "a").contains("; Secure"));
-    assert!(!session_cookie(true, "a").contains("; Secure"));
+    assert!(session_cookie(false, "a", REMEMBER_SESSION_SECONDS).starts_with("__Host-radar=a;"));
+    assert!(session_cookie(false, "a", REMEMBER_SESSION_SECONDS).contains("; Secure"));
+    assert!(session_cookie(false, "a", REMEMBER_SESSION_SECONDS).contains("Max-Age=2592000"));
+    assert!(!session_cookie(true, "a", SHORT_SESSION_SECONDS).contains("; Secure"));
+    assert!(session_cookie(true, "a", SHORT_SESSION_SECONDS).contains("Max-Age=43200"));
     let mut h = HeaderMap::new();
     h.insert(
         header::COOKIE,
@@ -985,9 +1080,32 @@ fn secure_and_lan_sessions_are_separate() {
     assert_eq!(cookie(&h, true), "test");
     assert_eq!(cookie(&h, false), "safe");
     for lan in [true, false] {
-        let clear = session_cookie(lan, "");
+        let clear = session_cookie(lan, "", REMEMBER_SESSION_SECONDS);
         assert!(clear.contains("HttpOnly;") && clear.contains("SameSite=Strict; Max-Age=0"));
     }
+}
+
+#[test]
+fn persistent_sessions_store_hashed_tokens_for_30_days() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db::init(&db)?;
+    let raw = "secret-session-token";
+    let hashed = hash_token(raw);
+    assert_ne!(hashed, raw);
+    let t = 1800000000i64;
+    let expires = t + REMEMBER_SESSION_SECONDS;
+    db.execute(
+        "INSERT INTO sessions(id_hash,csrf,expires,created,steam_id) VALUES(?,?,?,?,?)",
+        rusqlite::params![hashed, "csrf-1", expires, t, "76561198000000000"],
+    )?;
+    let (got_exp, got_sid): (i64, Option<String>) = db.query_row(
+        "SELECT expires,steam_id FROM sessions WHERE id_hash=?",
+        [&hashed],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(got_exp - t, 30 * 86400);
+    assert_eq!(got_sid.as_deref(), Some("76561198000000000"));
+    Ok(())
 }
 
 #[test]

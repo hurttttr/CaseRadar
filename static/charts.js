@@ -630,24 +630,20 @@ function analysisCharts(r, f) {
         return message("账本已更新，请刷新后再查看");
       show(
         m + " · 已结清 " + lots.length + " 批",
-        '<button id="monthCsv">导出当月明细</button>' +
-          chartTable(
-            ["批次", "商品", "平台", "数量", "成本", "净到", "结清"],
-            lots.map((l) => [
-              l.id,
-              name(l.item),
-              l.platform,
-              l.qty,
-              money(l.cost),
-              money(l.net),
-              local(l.closed),
-            ]),
-          ),
+        chartTable(
+          ["批次", "商品", "平台", "数量", "成本", "净到", "结清"],
+          lots.map((l) => [
+            l.id,
+            name(l.item),
+            l.platform,
+            l.qty,
+            money(l.cost),
+            money(l.net),
+            local(l.closed),
+          ]),
+        ),
+        { size: "lg" },
       );
-      $("monthCsv").onclick = () => {
-        if (!masked || confirm("导出包含实际金额，继续？"))
-          exportCsv(lots, "ledger-" + m + ".csv");
-      };
     }
   };
 }

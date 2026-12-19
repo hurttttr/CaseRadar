@@ -21,8 +21,11 @@
           required
           maxlength="256"
       /></label>
+      <label class="check remember-row"
+        ><input type="checkbox" id="remember" checked />保持登录 30
+        天（免登录）</label
+      >
       <button class="primary">登录</button>
-
     </form>
     <main id="welcome" class="card" hidden>
       <div class="brand"><i></i>CaseRadar</div>
@@ -57,8 +60,8 @@
             <small id="stamp"></small>
           </div>
           <div class="actions">
-            <button id="refresh">刷新</button
-            ><button class="primary" id="upload">导入 CSV</button>
+            <button id="sourceQuick">行情源</button>
+            <button class="primary" id="refresh">刷新</button>
           </div>
         </div>
         <div id="notice" hidden role="status"></div>
@@ -129,15 +132,46 @@
       </main>
     </div>
     <dialog id="drawer" aria-label="筛选机会">
-      <button id="done">完成筛选</button>
-    </dialog>
-    <dialog id="modal" aria-labelledby="caption">
-      <div class="row">
-        <h2 id="caption"></h2>
-        <button id="close" aria-label="关闭">关闭</button>
+      <div class="modal-head">
+        <h2>筛选机会</h2>
+        <button id="drawerClose" type="button" class="icon-btn" aria-label="关闭筛选">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
       </div>
-      <div id="body"></div>
-      <p id="error" role="alert"></p>
+      <div class="modal-body" id="drawerBody"></div>
+      <div class="modal-foot">
+        <button id="done" type="button" class="primary">完成筛选</button>
+      </div>
+    </dialog>
+    <dialog id="modal" aria-labelledby="caption" data-size="md">
+      <div class="modal-head">
+        <div class="modal-title-group">
+          <button id="modalBack" type="button" class="icon-btn" aria-label="返回" hidden>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+          <div class="modal-title-text">
+            <h2 id="caption"></h2>
+            <small id="modalSub" hidden></small>
+          </div>
+        </div>
+        <button id="close" type="button" class="icon-btn" aria-label="关闭">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="error" role="alert" hidden></div>
+      <div id="body" class="modal-body"></div>
+    </dialog>
+    <dialog id="confirmModal" aria-labelledby="confirmTitle" data-size="sm">
+      <div class="modal-head">
+        <h2 id="confirmTitle">确认操作</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirmText" class="confirm-text"></p>
+      </div>
+      <div class="modal-foot">
+        <button id="confirmCancel" type="button">取消</button>
+        <button id="confirmOk" type="button" class="primary">确认</button>
+      </div>
     </dialog>
     <div id="message" hidden role="alert"></div>
   </body>

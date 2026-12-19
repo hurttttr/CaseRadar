@@ -11,6 +11,7 @@ pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("../migrations/006_m5.sql"))?;
     db.execute_batch(include_str!("../migrations/007_validation.sql"))?;
     db.execute_batch(include_str!("../migrations/008_market.sql"))?;
+    db.execute_batch(include_str!("../migrations/010_sessions.sql"))?;
     if !db.table_exists(None, "tracking")? {
         db.pragma_update(None, "foreign_keys", false)?;
         let migrated = (|| -> Result<()> {
