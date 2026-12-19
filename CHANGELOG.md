@@ -2,6 +2,14 @@
 
 [发布指南](docs/releasing.md) · [全部版本](https://github.com/hurttttr/CaseRadar/releases)
 
+## [v0.4.1](https://github.com/hurttttr/CaseRadar/releases/tag/v0.4.1) · 2026-12-19
+
+- **Steam 无 SNI 直连加速与 DoH 故障转移**：内置 `rustls` 无 SNI 握手（`enable_sni = false`，环境变量 `STEAM_NO_SNI`，默认开启），保留 Mozilla WebPKI CA 链与 `steamcommunity.com` 证书 SAN 严格校验，无需安装根证书；默认节点池首位加入 `23.15.140.216`，支持通过 `doh.pub` 动态刷新节点并在 TLS 握手被 RST / 连接失败时自动故障转移。
+- **连接与加速设置增强**：「行情源管理 → 连接与加速」新增「省略 TLS SNI」勾选框；开启无 SNI 时自动跳过 ClientHello 分片，关闭时保留分片作为备用。
+- **总览页与趋势卡片布局修复**：修复「折扣趋势」物品下拉框 `#pick` 失去边框的问题，将物品、显示粒度与时间范围统一收入 `.trend-controls` 工具栏；去除重复商品名，移动采集说明至标题右侧；将 `┄` 替换为 CSS 绿色虚线 `.legend-dash`，优化选中点读数条 `.readout`、「今天待处理」卡片底部对齐及「当前机会」说明区间距。
+
+[安装、升级与限制](docs/releases/v0.4.1.md)
+
 ## [v0.4.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.4.0) · 2026-12-19
 
 - **行情源与弹窗系统全面重构**：升级为固定顶栏 / 独立滚动体 / 底部操作栏弹窗，支持三档尺寸、遮罩关闭、返回导航及自定义确认弹窗（替换原生 `confirm` / `prompt`）；「行情源」重写为 5 标签页（概览、原始观察、采集记录、站内提醒、连接与加速），观察池商品与原始采样默认折叠、支持检索。

@@ -20,7 +20,7 @@ struct NetClients {
     client: Client,
     rates: Client,
     cfg: AccelConfig,
-    tunnel: Option<LocalTunnel>,
+    tunnel: Option<Arc<LocalTunnel>>,
     proxy_kind: Option<String>,
 }
 pub(super) struct Service {
@@ -58,9 +58,15 @@ fn build_clients(cfg: AccelConfig) -> Result<NetClients> {
         proxy_kind = Some(kind);
     } else if cfg.mode == AccelMode::Watt {
         let ips = cfg.resolved_ips()?;
-        let t = LocalTunnel::start(ips, cfg.fragment)?;
+        // When SNI is omitted at the rustls layer, skip ClientHello fragmentation.
+        let use_fragment = cfg.fragment && !cfg.no_sni;
+        let t = Arc::new(LocalTunnel::start(ips, use_fragment)?);
         let proxy = reqwest::Proxy::all(t.proxy_url())?;
         builder = builder.proxy(proxy);
+        if cfg.no_sni {
+            let tls = crate::steam_accel::build_no_sni_tls_config()?;
+            builder = builder.use_preconfigured_tls(tls);
+        }
         tunnel = Some(t);
     }
     Ok(NetClients {
@@ -96,12 +102,15 @@ impl Service {
     fn proxy_kind(&self) -> Option<String> {
         self.net.lock().unwrap().proxy_kind.clone()
     }
+    fn tunnel(&self) -> Option<Arc<LocalTunnel>> {
+        self.net.lock().unwrap().tunnel.clone()
+    }
     fn active_ip(&self) -> Option<String> {
         self.net
             .lock()
             .unwrap()
             .tunnel
-            .as_ref()
+            .as_deref()
             .and_then(LocalTunnel::active_ip)
     }
     fn cn_header(&self) -> bool {
@@ -109,9 +118,10 @@ impl Service {
     }
     pub fn network_summary(&self, from_web: bool) -> Value {
         let net = self.net.lock().unwrap();
-        let active_ip = net.tunnel.as_ref().and_then(LocalTunnel::active_ip);
+        let active_ip = net.tunnel.as_deref().and_then(LocalTunnel::active_ip);
+        let live_pool = net.tunnel.as_deref().map(LocalTunnel::current_ips);
         net.cfg
-            .public(net.proxy_kind.as_deref(), from_web, active_ip)
+            .public(net.proxy_kind.as_deref(), from_web, active_ip, live_pool)
     }
     async fn read(
         &self,
@@ -460,19 +470,71 @@ impl Service {
         )
     }
     async fn request_bid(&self, name: &str) -> std::result::Result<Value, Error> {
-        let mut req = self
-            .client()
-            .get("https://steamcommunity.com/market/orderbook")
-            .query(&[
-                ("q", "Load"),
-                ("qp", &json!([730, name]).to_string()),
-                ("currency", "23"),
-                ("country", "CN"),
-            ]);
-        if self.cn_header() {
-            req = req.header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.5");
+        let build_req = || {
+            let mut req = self
+                .client()
+                .get("https://steamcommunity.com/market/orderbook")
+                .query(&[
+                    ("q", "Load"),
+                    ("qp", &json!([730, name]).to_string()),
+                    ("currency", "23"),
+                    ("country", "CN"),
+                ]);
+            if self.cn_header() {
+                req = req.header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.5");
+            }
+            req
+        };
+        let tunnel = self.tunnel();
+        let max_attempts = tunnel
+            .as_ref()
+            .map(|t| t.current_ips().len().clamp(1, 6))
+            .unwrap_or(1);
+        let mut last_err = None;
+        for _ in 0..max_attempts {
+            let tried = tunnel.as_deref().and_then(LocalTunnel::active_ip_addr);
+            match self.json(build_req(), 1024 * 1024).await {
+                Ok(v) => {
+                    if let (Some(t), Some(ip)) = (tunnel.as_deref(), tried) {
+                        t.set_active_ip(ip);
+                    }
+                    return order(&v).ok_or_else(|| error("无法识别 Steam 订单簿"));
+                }
+                Err(e @ (StatusCode::TOO_MANY_REQUESTS, _)) => return Err(e),
+                Err(e) => {
+                    if let (Some(t), Some(ip)) = (tunnel.as_deref(), tried) {
+                        t.advance_ip(ip);
+                    }
+                    last_err = Some(e);
+                }
+            }
         }
-        order(&self.json(req, 1024 * 1024).await?).ok_or_else(|| error("无法识别 Steam 订单簿"))
+        // If every current candidate failed and DoH refresh cooldown allows, pull fresh IPs once.
+        if let Some(t) = tunnel.as_deref()
+            && t.should_refresh_doh(now())
+        {
+            let extra = crate::steam_accel::resolve_doh_ips(&self.rates_client()).await;
+            let added = t.merge_ips(extra);
+            for _ in 0..added.min(3) {
+                let tried = t.active_ip_addr();
+                match self.json(build_req(), 1024 * 1024).await {
+                    Ok(v) => {
+                        if let Some(ip) = tried {
+                            t.set_active_ip(ip);
+                        }
+                        return order(&v).ok_or_else(|| error("无法识别 Steam 订单簿"));
+                    }
+                    Err(e @ (StatusCode::TOO_MANY_REQUESTS, _)) => return Err(e),
+                    Err(e) => {
+                        if let Some(ip) = tried {
+                            t.advance_ip(ip);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| error("Steam 连接失败，请检查 Watt 加速节点或 STEAM_PROXY")))
     }
     // Run on the DB worker after either side of a quote changes, even with no web clients.
     pub(super) fn record(&self, s: &mut Store, only: Option<i64>) -> Result<()> {
@@ -782,7 +844,14 @@ pub(super) async fn test_network(State(app): State<App>) -> Reply {
     let proxy_kind = app.steam.proxy_kind();
     let cfg = app.steam.cfg();
     let nodes = if proxy_kind.is_none() && cfg.mode == AccelMode::Watt {
-        let ips = cfg.resolved_ips().unwrap_or_default();
+        let ips = if let Some(t) = app.steam.tunnel() {
+            let extra = crate::steam_accel::resolve_doh_ips(&app.steam.rates_client()).await;
+            t.mark_doh_refreshed(now());
+            t.merge_ips(extra);
+            t.current_ips()
+        } else {
+            cfg.resolved_ips().unwrap_or_default()
+        };
         crate::steam_accel::bench_ips(&ips).await
     } else {
         vec![]
@@ -835,7 +904,7 @@ pub(super) async fn test_network(State(app): State<App>) -> Reply {
         ),
         Err((_, msg)) => {
             let h = if proxy_kind.is_none() && cfg.mode == AccelMode::Watt {
-                "可尝试在下方节点列表中更换其他 Akamai IP、开关 TLS 分片，或配置 STEAM_PROXY。"
+                "可尝试开启「省略 TLS SNI」、更换下方 Akamai IP，或配置 STEAM_PROXY。"
             } else {
                 "请检查网络连接或 STEAM_PROXY 配置。"
             };

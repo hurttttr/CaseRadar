@@ -40,12 +40,14 @@ function draw() {
   plotObserver.disconnect();
   if (!i || $("grid").hidden) {
     clearTrend();
+    if ($("trendHint")) $("trendHint").textContent = "";
     box.innerHTML =
       '<div class="empty">导入含费成本与 Steam 净到后查看折扣趋势</div>';
     return;
   }
   $("trendTitle").textContent =
-    (seriesType(i) === "intraday" ? "折扣趋势 · " : "每日趋势 · ") + i.name;
+    seriesType(i) === "intraday" ? "折扣趋势" : "每日趋势";
+  if ($("trendHint")) $("trendHint").textContent = "";
   box.innerHTML = '<div class="empty">读取历史…</div>';
   pendingPlot = () => showSeries(box, i, false, g);
   plotObserver.observe(box);
@@ -135,8 +137,13 @@ async function showSeries(box, i, detail, g) {
             .join("")) +
       '<button data-zoom="in">放大</button><button data-zoom="out">缩小</button><button data-zoom="reset">重置</button></div>'
     : "";
+  if (!detail && $("trendHint")) {
+    $("trendHint").textContent = h.estimated
+      ? "自动采集 · 每时间段显示最后一次有效折扣"
+      : "";
+  }
   box.innerHTML =
-    (h.estimated
+    (detail && h.estimated
       ? "<small>自动采集 · 每个时间段显示最后一次有效折扣</small>"
       : "") +
     controls +
@@ -179,7 +186,7 @@ async function showSeries(box, i, detail, g) {
         title +
         '，左右键查看各时间点" viewBox="0 0 ' +
         width +
-        ' 144">';
+        ' 150">';
       for (const v of [
         low,
         high,
@@ -247,11 +254,11 @@ async function showSeries(box, i, detail, g) {
       graphs.push({ Y, vals });
       return (
         svg +
-        '<text x="51" y="138">' +
+        '<text x="51" y="142">' +
         time(first) +
         '</text><text text-anchor="end" x="' +
         (width - 4) +
-        '" y="138">' +
+        '" y="142">' +
         time(last) +
         '</text><path class="cursor" stroke="var(--muted)" d="M0 4V119"/><circle r="4" fill="var(--card)" stroke="var(--blue)" stroke-width="2"/></svg>'
       );
@@ -272,7 +279,7 @@ async function showSeries(box, i, detail, g) {
       graph(false) +
       '<small class="readout" aria-live="polite"></small><details><summary>越低越省 · 目标 ' +
       target +
-      " 折 ┄ · ◆ 换平台 · 可净算 " +
+      ' 折 <span class="legend-dash" aria-hidden="true"></span> · ◆ 换平台 · 可净算 ' +
       h.valid +
       "/" +
       h.samples +

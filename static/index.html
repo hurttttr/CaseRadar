@@ -69,8 +69,19 @@
         <section id="metrics"></section>
         <div id="grid">
           <section class="card" id="trend">
-            <div class="row">
+            <div class="row trend-head">
               <h2 id="trendTitle">折扣趋势</h2>
+              <small id="trendHint" class="trend-hint"></small>
+            </div>
+            <div class="trend-controls">
+              <select id="pick" aria-label="趋势商品"></select>
+              <select id="seriesMode" aria-label="趋势类型">
+                <option value="auto">按采集频率显示</option>
+                <option value="intraday">分时折扣</option>
+                <option value="median">每日成交中位价 · USD</option>
+                <option value="sold">每日成交量 · 件</option>
+                <option value="ratio">每日折扣 · 折</option>
+              </select>
               <select id="days" aria-label="历史区间">
                 <option value="7">近 7 天</option>
                 <option selected value="30">近 30 天</option>
@@ -78,19 +89,11 @@
                 <option value="365">近 1 年</option>
               </select>
             </div>
-            <select id="pick" aria-label="趋势商品"></select>
-            <select id="seriesMode" aria-label="趋势类型">
-              <option value="auto">按采集频率显示</option>
-              <option value="intraday">分时折扣</option>
-              <option value="median">每日成交中位价 · USD</option>
-              <option value="sold">每日成交量 · 件</option>
-              <option value="ratio">每日折扣 · 折</option>
-            </select>
             <div id="plot"></div>
           </section>
           <section class="card" id="tasks"></section>
           <section class="card" id="market">
-            <div class="row">
+            <div class="row market-head">
               <h2>当前机会</h2>
               <button id="filters">筛选</button>
               <div id="filterbar">
@@ -120,8 +123,10 @@
                 >
               </div>
             </div>
-            <small id="steamProgress" aria-live="polite"></small>
-            <small>折扣 = 含费买价 ÷ Steam 预计净到 × 10。Steam 和 CS2 分别按净额的 5% 和 10% 估算手续费，每项最低 1 分。实际以 Steam 确认为准。</small>
+            <div class="market-meta">
+              <small id="steamProgress" aria-live="polite"></small>
+              <small>折扣 = 含费买价 ÷ Steam 预计净到 × 10。Steam 和 CS2 分别按净额的 5% 和 10% 估算手续费，每项最低 1 分。实际以 Steam 确认为准。</small>
+            </div>
             <div id="quotes"></div>
             <div id="pages" class="row"></div>
           </section>

@@ -12,6 +12,7 @@ services:
       LAN_HTTP: "${LAN_HTTP:-0}"
       STEAM_PROXY: "${STEAM_PROXY:-}"
       STEAM_ACCEL: "${STEAM_ACCEL:-watt}"
+      STEAM_NO_SNI: "${STEAM_NO_SNI:-1}"
       STEAM_IPS: "${STEAM_IPS:-}"
       STEAM_FRAGMENT: "${STEAM_FRAGMENT:-1}"
       STEAM_CN_HEADER: "${STEAM_CN_HEADER:-1}"

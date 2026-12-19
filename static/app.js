@@ -1901,13 +1901,13 @@ function renderNetworkTestBox(r) {
 function renderSourceNetwork(net) {
   const mode = net?.mode === "direct" ? "direct" : "watt";
   const modes = [
-    ["watt", "Watt 模式（内置反代隧道 + TLS 分片，推荐）"],
+    ["watt", "Watt 模式（无 SNI 直连隧道 + DoH 故障转移，推荐）"],
     ["direct", "普通直连（不使用隧道）"],
   ];
   const defaultPool = (net?.ipPool || []).join(", ");
   return (
     '<div class="stack">' +
-    '<div class="info-banner"><small>仿照 Watt Toolkit 本地反向代理思路，在容器内启动仅限 steamcommunity.com:443 的回环隧道，直连 Akamai 节点并将 TLS ClientHello 在 SNI 处分片发送以规避干扰；<b>无需安装根证书</b>，完整保留端到端 TLS 校验。若你本机未开启海外分流且处于大陆直连环境，出口 IP 仍为大陆，orderbook 可直接返回国区 CNY。</small></div>' +
+    '<div class="info-banner"><small>仿照 Watt Toolkit 思路，在容器内启动仅限 steamcommunity.com:443 的回环隧道，通过 <b>doh.pub DoH</b> 动态获取真实 Akamai 节点，并在 TLS 握手时<b>省略 SNI</b> 以规避 SNI RST 干扰，失败时自动故障转移到下一节点；<b>无需安装根证书</b>，完整保留 CA 链与 steamcommunity.com 证书域名校验。直连环境下出口 IP 仍为大陆，orderbook 可直接返回国区 CNY。</small></div>' +
     (net?.proxyConfigured
       ? '<div class="sub-panel warn-panel"><b>当前已启用代理：' +
         esc(net.proxyKind) +
@@ -1925,10 +1925,13 @@ function renderSourceNetwork(net) {
     '<div id="wattOpts" class="form"' +
     (mode === "watt" ? "" : " hidden") +
     ">" +
+    '<label class="check"><input name="noSni" type="checkbox"' +
+    (net?.noSni !== false ? " checked" : "") +
+    ">省略 TLS SNI（绕过 SNI RST 干扰，保留严格证书校验，推荐）</label>" +
     '<label class="check"><input name="fragment" type="checkbox"' +
     (net?.fragment !== false ? " checked" : "") +
-    ">启用 TLS ClientHello 分片（绕过 SNI RST 干扰）</label>" +
-    '<label>Akamai 节点 IP 池（可选，留空使用内置池）<textarea name="customIps" rows="3" placeholder="每行或逗号分隔，例如：&#10;23.63.77.13&#10;23.35.100.199">' +
+    ">关闭无 SNI 时启用 ClientHello 分片（备用）</label>" +
+    '<label>Akamai 节点 IP 池（可选，留空使用内置池 + DoH 自动刷新）<textarea name="customIps" rows="3" placeholder="每行或逗号分隔，例如：&#10;23.15.140.216&#10;23.35.100.199">' +
     esc(net?.customIps || "") +
     "</textarea><small>当前生效节点池：" +
     esc(defaultPool || "内置默认池") +
@@ -1980,6 +1983,7 @@ function bindSourceHandlers(s) {
           {
             mode: v.mode,
             customIps: (v.customIps || "").trim(),
+            noSni: !!v.noSni,
             fragment: !!v.fragment,
             cnHeader: !!v.cnHeader,
           },
