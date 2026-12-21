@@ -377,8 +377,10 @@ function summary() {
 
 function dealLine(a) {
   const b = a.snapshot.best;
-  const label = esc(b.platform) + " · " + esc(b.ratio) + " 折";
-  const expired = b.expires < current();
+  const fc = b.forecastRatio ? "（7日预测 " + esc(b.forecastRatio) + " 折）" : "";
+  const qty = a.snapshot.sizing?.qty ? " · 凑额约 " + a.snapshot.sizing.qty + " 件" : "";
+  const label = esc(b.platform) + " · " + esc(b.ratio) + " 折" + fc;
+  const expired = a.active === false || b.expires < current();
   return row(
     "<b>" +
       esc(a.name) +
@@ -388,50 +390,72 @@ function dealLine(a) {
       local(a.at) +
       " · 买入 " +
       money(b.cost) +
-      " · 估计净到 " +
+      " · 预计净到 " +
       money(b.net) +
+      qty +
       (expired ? " · 报价已过期" : "") +
+      (a.read ? " · 已读" : "") +
       "</small>",
-    b.url ? link("去 " + esc(b.platform) + " 核价", b.url) : "",
+    (b.url ? link("去 " + esc(b.platform) + " 核价", b.url) : "") +
+      (a.read ? "" : " " + btn("已读", "readAlert", a.id, "btn-sm")),
   );
 }
 let lastDeal = 0;
 function showDeals(src) {
   const deals = src.alerts.filter((a) => a.snapshot.source === "steam-direct");
+  const unreadActive = deals.filter((a) => !a.read && (a.active ?? a.snapshot.best.expires >= current()));
+  const history = deals.filter((a) => !unreadActive.includes(a));
   const box = $("dealNotice");
   box.hidden = !deals.length;
   if (!deals.length) return;
-  const latest = deals[0];
-  const newDeal = lastDeal !== latest.id;
-  if (
-    newDeal &&
-    latest.snapshot.best.expires >= current() &&
-    current() - latest.at < 120
-  ) {
-    message(
-      "低于七折 · " +
-        latest.name +
-        " · " +
-        latest.snapshot.best.platform +
-        " " +
-        latest.snapshot.best.ratio +
-        " 折",
-    );
+  const latest = unreadActive[0];
+  if (latest) {
+    const newDeal = lastDeal !== latest.id;
+    if (newDeal && current() - latest.at < 120) {
+      message(
+        "折扣达标 · " +
+          latest.name +
+          " · " +
+          latest.snapshot.best.platform +
+          " " +
+          latest.snapshot.best.ratio +
+          " 折" +
+          (latest.snapshot.best.forecastRatio ? "（预测 " + latest.snapshot.best.forecastRatio + " 折）" : ""),
+      );
+    }
+    lastDeal = latest.id;
   }
-  lastDeal = latest.id;
   const open = box.querySelector("details")?.open;
-  box.innerHTML =
-    '<b class="good">低于七折 · 站内提醒</b>' +
-    dealLine(latest) +
-    (deals.length > 1
-      ? "<details" +
-        (open ? " open" : "") +
-        "><summary>查看前 " +
-        (deals.length - 1) +
-        " 条提醒</summary>" +
-        deals.slice(1).map(dealLine).join("") +
-        "</details>"
-      : "");
+  if (unreadActive.length) {
+    box.innerHTML =
+      '<div class="row deal-head"><b class="good">当前有效提醒（' +
+      unreadActive.length +
+      ' 条）</b>' +
+      btn("全部已读", "readAllAlerts", "", "btn-sm") +
+      "</div>" +
+      unreadActive.slice(0, 5).map(dealLine).join("") +
+      (history.length
+        ? "<details" +
+          (open ? " open" : "") +
+          "><summary>已读 / 过期提醒（" +
+          history.length +
+          " 条）</summary>" +
+          history.slice(0, 20).map(dealLine).join("") +
+          "</details>"
+        : "");
+  } else {
+    box.innerHTML =
+      '<div class="row deal-head"><small>暂无未读有效提醒</small>' +
+      btn("全部已读", "readAllAlerts", "", "btn-sm") +
+      "</div>" +
+      "<details" +
+      (open ? " open" : "") +
+      "><summary>查看历史提醒（" +
+      history.length +
+      " 条）</summary>" +
+      history.slice(0, 20).map(dealLine).join("") +
+      "</details>";
+  }
 }
 function render() {
   $("heading").textContent = titles[view];
@@ -449,8 +473,9 @@ function render() {
         " 轮采集失败。请检查行情源，最近成功 " +
         local(src.last);
   }
-  if (src.alerts.length)
-    $("stamp").textContent += " · 站内提醒 " + src.alerts.length + " 条";
+  const unreadAlerts = src.alerts.filter((a) => !a.read && (a.active ?? true)).length;
+  if (unreadAlerts)
+    $("stamp").textContent += " · 未读提醒 " + unreadAlerts + " 条";
   document
     .querySelectorAll("nav button")
     .forEach((b) => b.classList.toggle("active", b.dataset.view === view));
@@ -507,11 +532,21 @@ function quotes() {
       (!category || i.category === category) &&
       i.name.toLowerCase().includes(q) &&
       (!$("hit").checked || b?.hit) &&
+      (!$("eligibleOnly")?.checked || i.sizing?.eligible) &&
       (!platform ||
         [...i.quotes, ...observations(i)].some((x) => x.platform === platform)),
   );
-  if ($("ranking").value === "volume")
+  const rankMode = $("ranking").value;
+  if (rankMode === "volume")
     rows.sort((a, b) => (b.i.volume ?? -1) - (a.i.volume ?? -1));
+  else if (rankMode === "forecast")
+    rows.sort((a, b) => {
+      const av = a.b?.forecastRatioBp ?? a.b?.ratioBp ?? 999999;
+      const bv = b.b?.forecastRatioBp ?? b.b?.ratioBp ?? 999999;
+      return av - bv;
+    });
+  else if (rankMode === "price")
+    rows.sort((a, b) => (b.b?.cost ?? -1) - (a.b?.cost ?? -1));
   page = Math.min(page, Math.max(0, Math.ceil(rows.length / 50) - 1));
   $("quotes").innerHTML =
     rows
@@ -579,10 +614,42 @@ function quotes() {
           );
         };
         const cat = categories[i.category] ? i.category : "case";
+        const sz = i.sizing;
+        const fc = i.forecast;
+        const targetYuan = ((sz?.walletTargetFen ?? data.strategy?.wallet_target_fen ?? 10000) / 100).toFixed(0);
+        const fcPill = b?.forecastRatio
+          ? '<span class="fc-tag" title="7日保守净得 ' +
+            esc(money(fc?.net)) +
+            " · " +
+            esc(fc?.label || "") +
+            (fc?.spreadPct != null ? " · IQR波动 " + fc.spreadPct + "%" : "") +
+            '">预测 ' +
+            esc(b.forecastRatio) +
+            " 折</span>"
+          : "";
+        const qtyPill = sz?.qty
+          ? '<span class="meta-text">凑¥' +
+            targetYuan +
+            "约 " +
+            sz.qty +
+            " 件</span>"
+          : "";
+        const eligPill = sz?.reasons?.length
+          ? '<span class="elig-pill" title="' +
+            esc(sz.reasons.join("；")) +
+            '">' +
+            esc(sz.reasons[0]) +
+            "</span>"
+          : "";
+        const sellDepth = b?.sellCount != null
+          ? " · " + esc(b.platform) + "在售 " + b.sellCount.toLocaleString("zh-CN")
+          : "";
         return (
           '<div class="entry" data-cat="' +
           esc(cat) +
-          '"><div class="item-cell"><b class="item-title">' +
+          '"' +
+          (sz?.reasons?.length ? ' data-ineligible="1"' : "") +
+          '><div class="item-cell"><b class="item-title">' +
           name(i.id) +
           '</b><div class="item-meta"><span class="cat-badge cat-' +
           esc(cat) +
@@ -590,10 +657,15 @@ function quotes() {
           categories[cat] +
           '</span><span class="meta-text">目标 ' +
           (i.target / 1000).toFixed(2) +
-          ' 折</span></div><small class="item-vol" title="' +
+          " 折</span>" +
+          fcPill +
+          qtyPill +
+          eligPill +
+          '</div><small class="item-vol" title="' +
           esc(local(i.volumeAt)) +
           '">Steam 24h 成交 ' +
           (i.volume == null ? "—" : i.volume.toLocaleString("zh-CN") + " 件") +
+          sellDepth +
           "</small></div>" +
           price("BUFF") +
           price("UU") +
@@ -634,11 +706,12 @@ function quotes() {
         ((page + 1) * 50 < rows.length ? btn("下一页", "next") : "")
       : "";
 }
-for (const k of ["search", "hit", "category", "platform", "ranking"])
-  $(k).oninput = () => {
-    page = 0;
-    quotes();
-  };
+for (const k of ["search", "hit", "eligibleOnly", "category", "platform", "ranking"])
+  if ($(k))
+    $(k).oninput = () => {
+      page = 0;
+      quotes();
+    };
 $("pick").onchange = () => {
   chosen = +$("pick").value;
   draw();
@@ -943,9 +1016,13 @@ function more() {
     btn("采集设置", "preferences") +
     btn("管理通知渠道", "manageChannels") +
     btn("补录 Steam 净额", "fee") +
+    btn("策略与提醒", "strategySettings") +
     btn("通知与渠道", "notifications") +
     "</div><h2>观察池</h2>" +
+    '<div class="actions">' +
     btn("添加商品", "addWatch") +
+    btn("批量导入候选", "bulkWatch") +
+    "</div>" +
     '<input type="search" id="watchSearch" placeholder="搜索商品名或品类" aria-label="搜索观察池"><div id="watches">' +
     data.items
       .map((i) => {
@@ -1253,6 +1330,36 @@ function detail(i) {
           (i.target / 1000).toFixed(2) +
           " 折</small></article></div>"
         : "") +
+      (i.forecast?.net
+        ? '<section class="sub-panel"><h3>7 天预测与额度估算</h3><div class="kpi-grid kpi-compact">' +
+          '<article class="kpi-card"><small>保守预测净得 (P25)</small><strong>' +
+          money(i.forecast.net) +
+          "</strong><small>" +
+          esc(i.forecast.label) +
+          " · " +
+          i.forecast.days +
+          " 天 / " +
+          i.forecast.buckets +
+          " 桶</small></article>" +
+          '<article class="kpi-card"><small>常态中位净得 (P50)</small><strong>' +
+          money(i.forecast.p50) +
+          "</strong><small>区间 " +
+          money(i.forecast.min) +
+          " ~ " +
+          money(i.forecast.max) +
+          "</small></article>" +
+          '<article class="kpi-card"><small>历史波动</small><strong>IQR ' +
+          i.forecast.spreadPct +
+          "%</strong><small>全幅 " +
+          i.forecast.rangePct +
+          "%</small></article>" +
+          '<article class="kpi-card"><small>凑额估算</small><strong>' +
+          (i.sizing?.qty ? i.sizing.qty + " 件" : "—") +
+          "</strong><small>目标 ¥" +
+          ((i.sizing?.walletTargetFen ?? 10000) / 100).toFixed(0) +
+          (i.sizing?.reasons?.length ? " · " + esc(i.sizing.reasons[0]) : " · 满足策略") +
+          "</small></article></div></section>"
+        : "") +
       (i.quotes.length
         ? '<section class="sub-panel"><h3>平台核价</h3><div class="table-wrap"><table class="data-table"><thead><tr><th>平台</th><th>在售</th><th>求购 / 买费</th><th>更新时间</th></tr></thead><tbody>' +
           i.quotes
@@ -1423,6 +1530,96 @@ document.addEventListener("click", async (e) => {
         $("trend").scrollIntoView();
         $("days").focus();
         break;
+      case "readAlert":
+        await api("alerts/read", { ids: [+id] });
+        await refresh();
+        break;
+      case "readAllAlerts":
+        await api("alerts/read", { all: true });
+        await refresh();
+        message("已全部标记为已读");
+        break;
+      case "strategySettings": {
+        const s = data.strategy || {
+          wallet_target_fen: 10000,
+          min_unit_price_fen: 200,
+          min_sell_count: 50,
+          min_daily_volume: 300,
+          max_qty_for_target: 60,
+          alert_cooldown_secs: 21600,
+          alert_min_improve_bp: 150,
+          alert_confirm_count: 2,
+          use_forecast_for_alerts: true,
+        };
+        form(
+          "策略与提醒设置",
+          '<div class="form-grid">' +
+            input("目标钱包额度（元）", "wallet", (s.wallet_target_fen / 100).toFixed(0), "number", 'required min="10" max="10000" step="1"') +
+            input("最低单件买入价（元）", "minPrice", (s.min_unit_price_fen / 100).toFixed(2), "number", 'required min="0" max="10000" step="0.1"') +
+            input("最大凑额件数", "maxQty", s.max_qty_for_target, "number", 'required min="1" max="5000" step="1"') +
+            input("最低平台在售量", "minSell", s.min_sell_count, "number", 'required min="0" max="1000000" step="1"') +
+            input("最低 Steam 24h 成交", "minVol", s.min_daily_volume, "number", 'required min="0" max="1000000" step="1"') +
+            input("提醒冷却（小时）", "cooldownH", (s.alert_cooldown_secs / 3600).toFixed(1), "number", 'required min="0.5" max="48" step="0.5"') +
+            input("冷却内重报需更低折数", "improveFold", (s.alert_min_improve_bp / 1000).toFixed(2), "number", 'required min="0" max="3" step="0.05"') +
+            input("连续达标确认次数", "confirm", s.alert_confirm_count, "number", 'required min="1" max="5" step="1"') +
+            '</div><label class="check"><input type="checkbox" name="useForecast"' +
+            (s.use_forecast_for_alerts ? " checked" : "") +
+            " />提醒同时要求 7 天保守预测折也达标（防求购毛刺误报）</label>",
+          "保存策略",
+          (v) =>
+            api(
+              "strategy",
+              {
+                wallet_target_fen: Math.round(Number(v.wallet) * 100),
+                min_unit_price_fen: Math.round(Number(v.minPrice) * 100),
+                max_qty_for_target: +v.maxQty,
+                min_sell_count: +v.minSell,
+                min_daily_volume: +v.minVol,
+                alert_cooldown_secs: Math.round(Number(v.cooldownH) * 3600),
+                alert_min_improve_bp: Math.round(Number(v.improveFold) * 1000),
+                alert_confirm_count: +v.confirm,
+                use_forecast_for_alerts: v.useForecast === "on",
+              },
+              "PUT",
+            ),
+        );
+        break;
+      }
+      case "bulkWatch":
+        form(
+          "批量导入商品",
+          '<p><small>每行格式：<code>Steam英文全名,品类,频率</code>（品类：case/capsule/package/terminal/skin；频率：auto/daily/fast，后两项可省略）。</small></p>' +
+            '<div class="actions">' +
+            '<button type="button" class="primary" data-act="enrollCandidates" data-id="">一键补齐 24 件调研候选</button>' +
+            '</div><label>自定义清单<textarea name="text" rows="6" placeholder="AK-47 | Slate (Field-Tested),skin,auto\nM4A1-S | Decimator (Field-Tested),skin,auto"></textarea></label>',
+          "导入清单",
+          async (v) => {
+            if (!v.text.trim()) throw new Error("请输入商品清单或点击上方一键补齐");
+            const r = await api("watchlist/bulk", { text: v.text, mode: "auto" });
+            return r;
+          },
+          {
+            onSuccess: (r) => {
+              $("modal").close();
+              message(
+                "已新增 " +
+                  r.added +
+                  " 件，跳过 " +
+                  r.skipped +
+                  " 件" +
+                  (r.errors?.length ? "，异常 " + r.errors.length + " 行" : ""),
+              );
+            },
+          },
+        );
+        break;
+      case "enrollCandidates": {
+        const r = await api("watchlist/bulk", { preset: "candidates_24", mode: "auto" });
+        await refresh();
+        $("modal").close();
+        message("24 件候选：新增 " + r.added + " 件，已存在 " + r.skipped + " 件");
+        break;
+      }
       case "addWatch":
         form(
           "添加商品",

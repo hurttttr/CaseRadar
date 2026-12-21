@@ -111,8 +111,10 @@
                   <option value="skin">枪皮</option>
                 </select>
                 <select id="ranking" aria-label="排序">
-                  <option value="discount">折扣优先</option>
+                  <option value="forecast">预测7天折优先</option>
+                  <option value="discount">当前折扣优先</option>
                   <option value="volume">24h 成交量优先</option>
+                  <option value="price">单价从高到低</option>
                 </select>
                 <select id="platform" aria-label="平台">
                   <option value="">全部平台</option>
@@ -120,6 +122,8 @@
                   <option>UU</option><option>C5</option></select
                 ><label class="check"
                   ><input id="hit" type="checkbox" />只看达标</label
+                ><label class="check"
+                  ><input id="eligibleOnly" type="checkbox" />满足额度与单价</label
                 >
               </div>
             </div>

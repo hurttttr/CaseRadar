@@ -1260,6 +1260,11 @@ summary {
 
 #dealNotice { margin-bottom: 14px; border-left: 4px solid var(--good); }
 #dealNotice .line { margin-top: 8px; }
+.deal-head { align-items: center; justify-content: space-between; gap: 8px; }
+.fc-tag { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: color-mix(in srgb, var(--blue) 14%, transparent); color: var(--blue); }
+.elig-pill { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
+.entry[data-ineligible="1"] { opacity: 0.72; }
+.form textarea { width: 100%; min-height: 110px; font-family: ui-monospace, monospace; font-size: 12px; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
 .c5Line { color: #9867dd; }
 #filterbar { flex-wrap: wrap; }
 

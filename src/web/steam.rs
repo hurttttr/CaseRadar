@@ -421,8 +421,54 @@ fn proceeds(total: i64) -> Option<i64> {
     }
     (lo > 0).then_some(lo)
 }
+fn fresh_rate_date(raw: &str, t: i64) -> Option<chrono::NaiveDate> {
+    let date = chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok()?;
+    let ts = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+    // Allow up to 1 day ahead to tolerate UTC vs exchange/local date rollover.
+    (-86400..=432000).contains(&(t - ts)).then_some(date)
+}
+
+fn parse_sina_line(text: &str, symbol: &str) -> Option<(f64, String)> {
+    let prefix = format!("var hq_str_{symbol}=\"");
+    let rest = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(&prefix))?;
+    let inner = rest.split('"').next()?;
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() < 10 {
+        return None;
+    }
+    let price = parts[8]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .or_else(|| parts[1].trim().parse::<f64>().ok())?;
+    let date = parts.last()?.trim().to_owned();
+    Some((price, date))
+}
+
+fn parse_sina_fx(raw: &[u8], t: i64) -> Option<Value> {
+    let text = String::from_utf8_lossy(raw);
+    let (usd_rate, date_raw) = parse_sina_line(&text, "fx_susdcny")?;
+    let date = fresh_rate_date(&date_raw, t)?;
+    let usd = micros(usd_rate)?;
+    let jpy = parse_sina_line(&text, "fx_sjpycny").and_then(|(r, _)| {
+        let m = r * 1_000_000.0;
+        (10_000.0..=150_000.0).contains(&m).then(|| m.round() as i64)
+    });
+    Some(json!({
+        "micros": usd,
+        "jpyMicros": jpy,
+        "at": t,
+        "source": "新浪财经",
+        "date": date.to_string()
+    }))
+}
+
 impl Service {
     async fn exchange(&self) -> Option<Value> {
+        let t = now();
         let request = self
             .rates_client()
             .get("https://api.coinbase.com/v2/exchange-rates?currency=USD");
@@ -437,37 +483,41 @@ impl Service {
                 .as_str()
                 .and_then(|s| s.parse().ok())
                 .and_then(|n| yen_micros(rate, n));
-            return Some(json!({"micros":rate,"jpyMicros":jpy,"at":now(),"source":"Coinbase"}));
+            return Some(json!({"micros":rate,"jpyMicros":jpy,"at":t,"source":"Coinbase"}));
         }
-        let v = self
+        if let Ok(v) = self
             .json(
                 self.rates_client()
                     .get("https://api.frankfurter.dev/v2/rate/USD/CNY"),
                 8192,
             )
             .await
-            .ok()?;
-        if v["base"] != "USD" || v["quote"] != "CNY" {
-            return None;
+            && v["base"] == "USD"
+            && v["quote"] == "CNY"
+            && let Some(date) = v["date"].as_str().and_then(|s| fresh_rate_date(s, t))
+            && let Some(usd) = v["rate"].as_f64().and_then(micros)
+        {
+            let jpy = self
+                .json(
+                    self.rates_client()
+                        .get("https://api.frankfurter.dev/v2/rate/USD/JPY"),
+                    8192,
+                )
+                .await
+                .ok()
+                .filter(|q| q["base"] == "USD" && q["quote"] == "JPY" && q["date"] == v["date"])
+                .and_then(|q| yen_micros(usd, q["rate"].as_f64()?));
+            return Some(
+                json!({"micros":usd,"jpyMicros":jpy,"at":t,"source":"Frankfurter 参考价","date":date.to_string()}),
+            );
         }
-        let date = chrono::NaiveDate::parse_from_str(v["date"].as_str()?, "%Y-%m-%d").ok()?;
-        if !(0..=432000).contains(&(now() - date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())) {
-            return None;
-        }
-        let usd = micros(v["rate"].as_f64()?)?;
-        let jpy = self
-            .json(
-                self.rates_client()
-                    .get("https://api.frankfurter.dev/v2/rate/USD/JPY"),
-                8192,
-            )
-            .await
-            .ok()
-            .filter(|q| q["base"] == "USD" && q["quote"] == "JPY" && q["date"] == v["date"])
-            .and_then(|q| yen_micros(usd, q["rate"].as_f64()?));
-        Some(
-            json!({"micros":usd,"jpyMicros":jpy,"at":now(),"source":"Frankfurter 参考价","date":date.to_string()}),
-        )
+        // Mainland China direct fallback (Sina Finance).
+        let sina_req = self
+            .rates_client()
+            .get("https://hq.sinajs.cn/list=fx_susdcny,fx_sjpycny")
+            .header(header::REFERER, "https://finance.sina.com.cn");
+        let raw = self.read(sina_req, 16 * 1024).await.ok()?;
+        parse_sina_fx(&raw, t)
     }
     async fn request_bid(&self, name: &str) -> std::result::Result<Value, Error> {
         let build_req = || {
@@ -562,7 +612,7 @@ impl Service {
             if only.is_some_and(|x| x != id) {
                 continue;
             }
-            let Some(mut item)=tx.query_row("SELECT market_hash_name,category,t.mode,coalesce(t.last_run,0) FROM items i JOIN tracking t ON t.item=i.id LEFT JOIN watch w ON w.item=i.id WHERE i.id=? AND coalesce(enabled,1)=1",[id],|r|Ok(json!({"id":id,"name":r.get::<_,String>(0)?,"category":r.get::<_,String>(1)?,"choices":[],"target":7000,"mode":r.get::<_,String>(2)?,"run":r.get::<_,i64>(3)?}))).optional()? else{continue};
+            let Some(mut item)=tx.query_row("SELECT market_hash_name,category,t.mode,coalesce(t.last_run,0),coalesce(w.target,7000) FROM items i JOIN tracking t ON t.item=i.id LEFT JOIN watch w ON w.item=i.id WHERE i.id=? AND coalesce(enabled,1)=1",[id],|r|Ok(json!({"id":id,"name":r.get::<_,String>(0)?,"category":r.get::<_,String>(1)?,"choices":[],"target":r.get::<_,i64>(4)?,"mode":r.get::<_,String>(2)?,"run":r.get::<_,i64>(3)?}))).optional()? else{continue};
             let run = item["run"].as_i64().unwrap();
             if only.is_none() && finished_run != Some(run) {
                 continue;
@@ -590,6 +640,8 @@ impl Service {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let cfg = crate::strategy::load(&s.db)?;
+        let depths = crate::strategy::all_depths(&s.db)?;
         let mut volume =
             s.db.prepare("SELECT sold,at FROM market_volume WHERE item=? AND at>?")?;
         for item in value["items"].as_array_mut().unwrap() {
@@ -603,14 +655,15 @@ impl Service {
                 item["volumeAt"] = json!(at);
             }
             attach_links(item, samples);
-            if item["enabled"] != true || item["mode"] == "local" {
-                continue;
+            if item["enabled"] == true
+                && item["mode"] != "local"
+                && let Some(q) = market.bids.get(&item["id"].as_i64().unwrap())
+            {
+                estimate(&s.db, item, q, &market.fx, samples, s.source.fees, t)?;
             }
-            let Some(q) = market.bids.get(&item["id"].as_i64().unwrap()) else {
-                continue;
-            };
-            estimate(&s.db, item, q, &market.fx, samples, s.source.fees, t)?;
+            crate::strategy::attach_item_metrics(&s.db, &cfg, &depths, item, t)?;
         }
+        value["strategy"] = json!(cfg);
         value["source"] = source;
         let from_web = crate::steam_accel::has_web_config(&s.db)?;
         value["market"] = json!({"fx":market.fx,"message":market.message,"network":self.network_summary(from_web)});
@@ -1049,5 +1102,31 @@ mod tests {
         assert!(identity(&v, "wrong").is_none());
         v.insert("openid.signed".into(), "identity".into());
         assert!(identity(&v, target).is_none());
+    }
+    #[test]
+    fn parses_sina_fx_and_allows_next_day_timezone() {
+        // 2026-12-19 14:40:00 UTC (22:40 UTC+8)
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 19)
+            .unwrap()
+            .and_hms_opt(14, 40, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        assert!(fresh_rate_date("2026-12-20", t).is_some());
+        assert!(fresh_rate_date("2026-12-19", t).is_some());
+        assert!(fresh_rate_date("2026-12-22", t).is_none());
+        assert!(fresh_rate_date("2026-12-01", t).is_none());
+
+        let sample = concat!(
+            "var hq_str_fx_susdcny=\"03:00:01,6.7030000000,6.7063000000,6.7030000000,90.0,6.7060,6.7095,6.7005,6.7030000000,USD/CNY,0,0,0,src,0,0,,2026-12-19\";\n",
+            "var hq_str_fx_sjpycny=\"05:59:30,0.0414420164,0.0414420164,0.0414420164,2.9,0.0415,0.0417,0.0414,0.0414420164,JPY/CNY,0,0,0,src,0,0,,2026-12-19\";\n"
+        );
+        let fx = parse_sina_fx(sample.as_bytes(), t).unwrap();
+        assert_eq!(fx["micros"], 6_703_000);
+        assert_eq!(fx["jpyMicros"], 41_442);
+        assert_eq!(fx["source"], "新浪财经");
+        assert_eq!(fx["date"], "2026-12-19");
+        assert_eq!(convert(1900, "JPY", &fx, t + 10), Some(79));
+        assert!(parse_sina_fx(b"var hq_str_fx_susdcny=\"bad\";", t).is_none());
     }
 }

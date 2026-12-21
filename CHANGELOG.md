@@ -2,6 +2,16 @@
 
 [发布指南](docs/releasing.md) · [全部版本](https://github.com/hurttttr/CaseRadar/releases)
 
+## [v0.5.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.5.0) · 2026-12-22
+
+- **监控扩容与深度留存**：启动自动以 `auto` 模式（每日低频打底、按周晋升高频）补齐 24 件高流动候选（2 密封终端、2 纪念包、3 武器箱、9 胶囊、8 枪皮）；新增 `market_depth` 表持久化 SteamDT `sellCount` / `bidCount`；新增 `POST /api/watchlist/bulk` 批量导入接口；归档自动精简 3 天前的旧 `poll_runs.samples` JSON，抑制库体积增长。
+- **7 天保守预测售价**：基于近 30 天 `market_samples` 按小时中位数去噪计算 Steam 净得 `P10/P25/P50/P75` 与 IQR 波动率，以保守净得 `min(P25, P50)` 推算 7 日预测折，有效过滤瞬时求购毛刺。
+- **目标额度与流动性筛选**：新增可配置策略（`GET/PUT /api/strategy`，默认目标钱包 ¥100、最低单价 ¥2.00、凑额上限 60 件、最低在售 50 件、最低 24h 成交 300 件），行情列表与核价弹窗同步展示预测折、凑额件数、平台在售量及过滤原因。
+- **提醒降噪与已读管理**：修复 `steam-direct` 与 `notify::valid()` 硬编码 `< 7 折`，改为读取单品 `target`；新增 6 小时冷却（显著降折 ≥0.15 折才提前重报）、连续 2 次确认防毛刺、5 分钟合并窗口及 `POST /api/alerts/read` 已读/全部已读；顶部提醒栏默认仅显示未读有效提醒。
+- **汇率兜底增强**：`exchange()` 在 Coinbase 与 Frankfurter 不可达时增加新浪财经直连兜底，并允许 1 天内的日期时区顺延。
+
+[安装、升级与限制](docs/releases/v0.5.0.md)
+
 ## [v0.4.1](https://github.com/hurttttr/CaseRadar/releases/tag/v0.4.1) · 2026-12-19
 
 - **Steam 无 SNI 直连加速与 DoH 故障转移**：内置 `rustls` 无 SNI 握手（`enable_sni = false`，环境变量 `STEAM_NO_SNI`，默认开启），保留 Mozilla WebPKI CA 链与 `steamcommunity.com` 证书 SAN 严格校验，无需安装根证书；默认节点池首位加入 `23.15.140.216`，支持通过 `doh.pub` 动态刷新节点并在 TLS 握手被 RST / 连接失败时自动故障转移。

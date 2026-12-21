@@ -22,7 +22,6 @@ pub fn save(db: &Connection, item: &Value, run: i64, fx: &Value, t: i64) -> Resu
     };
     let id = item["id"].as_i64().unwrap();
     let best = &item["choices"][0];
-    let previous=db.query_row("SELECT cost*10<net*7,at FROM market_samples WHERE item=? AND cost IS NOT NULL ORDER BY at DESC LIMIT 1",[id],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,i64>(1)?))).optional()?;
     let price = |p: &str| {
         item["choices"]
             .as_array()?
@@ -32,33 +31,130 @@ pub fn save(db: &Connection, item: &Value, run: i64, fx: &Value, t: i64) -> Resu
     };
     let cost = best["cost"].as_i64();
     let net = direct["net"].as_i64();
-    let changed=db.execute("INSERT OR IGNORE INTO market_samples(item,at,steam_at,run,currency,original,fx_micros,bid,net,buff,uu,c5,platform,cost,ratio,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    let changed = db.execute("INSERT OR IGNORE INTO market_samples(item,at,steam_at,run,currency,original,fx_micros,bid,net,buff,uu,c5,platform,cost,ratio,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![id,t,steam_at,run,direct["currency"].as_str(),direct["bid"].as_i64(),match direct["currency"].as_str(){Some("USD")=>fx["micros"].as_i64(),Some("JPY")=>fx["jpyMicros"].as_i64(),_=>None},direct["cny"].as_i64(),net,price("BUFF"),price("UU"),price("C5"),best["platform"].as_str(),cost,best["ratio"].as_str(),best["expires"].as_i64()])?;
-    if item["mode"] == "daily"
-        || changed == 0
-        || previous.is_some_and(|(below, at)| below && t - at < 1800)
+    if item["mode"] == "daily" || changed == 0 {
+        return Ok(());
+    }
+    let (Some(cost), Some(net)) = (cost, net) else {
+        return Ok(());
+    };
+    if cost <= 0 || net <= 0 {
+        return Ok(());
+    }
+    let target = item["target"].as_i64().unwrap_or(7000);
+    let Some(cur_bp) = crate::strategy::ratio_bp(cost, net) else {
+        return Ok(());
+    };
+    if cur_bp > target {
+        return Ok(());
+    }
+
+    let cfg = crate::strategy::load(db)?;
+    let fc = crate::strategy::forecast(db, id, t)?;
+    let fc_net = fc["net"].as_i64().filter(|&x| x > 0);
+    let eff_bp = if cfg.use_forecast_for_alerts {
+        match fc_net {
+            Some(fn_v) => crate::strategy::ratio_bp(cost, fn_v).unwrap_or(cur_bp),
+            None => cur_bp,
+        }
+    } else {
+        cur_bp
+    };
+    if eff_bp > target {
+        return Ok(());
+    }
+
+    // Apply sizing & liquidity filter (unit price, target qty cap, sellCount, 24h volume).
+    let plat = best["platform"].as_str().unwrap_or("");
+    let sell_count: Option<i64> = db
+        .query_row(
+            "SELECT sell_count FROM market_depth WHERE item=? AND platform=?",
+            params![id, plat],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let volume: Option<i64> = db
+        .query_row(
+            "SELECT sold FROM market_volume WHERE item=? AND at>=?",
+            params![id, t - 86400],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let eff_net = fc_net.unwrap_or(net);
+    let sizing = crate::strategy::evaluate_sizing(&cfg, cost, eff_net, sell_count, volume);
+    if sizing["alertEligible"] != true {
+        return Ok(());
+    }
+
+    // Require N consecutive qualifying samples to filter out single-poll bid spikes.
+    let need = cfg.alert_confirm_count.max(1) as usize;
+    let recent: Vec<(Option<i64>, Option<i64>)> = db
+        .prepare("SELECT cost,net FROM market_samples WHERE item=? ORDER BY at DESC LIMIT ?")?
+        .query_map(params![id, need as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if recent.len() < need
+        || !recent.iter().all(|(c, n)| {
+            matches!((c, n), (Some(c), Some(n)) if *c > 0 && *n > 0 && crate::strategy::ratio_bp(*c, *n).is_some_and(|bp| bp <= target))
+        })
     {
         return Ok(());
     }
-    if let (Some(cost), Some(net)) = (cost, net)
-        && cost * 10 < net * 7
+
+    // Enforce cooldown per item unless effective ratio materially improved.
+    let prev: Option<(i64, String)> = db
+        .query_row(
+            "SELECT at, snapshot FROM alerts WHERE item=? ORDER BY at DESC, id DESC LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((last_at, last_snap)) = prev
+        && t - last_at < cfg.alert_cooldown_secs
     {
-        let mut best = best.clone();
-        best["bid"] = direct["cny"].clone();
-        best["url"] = item["links"][best["platform"].as_str().unwrap()].clone();
-        if let Some(q) = item["quotes"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|q| q["platform"] == best["platform"]))
-        {
-            best["ask"] = q["ask"].clone();
-            best["fee"] = q["fee"].clone();
+        let last_bp = serde_json::from_str::<Value>(&last_snap)
+            .ok()
+            .and_then(|v| {
+                v["effectiveRatioBp"].as_i64().or_else(|| {
+                    let lc = v["best"]["cost"].as_i64()?;
+                    let ln = v["best"]["net"].as_i64()?;
+                    crate::strategy::ratio_bp(lc, ln)
+                })
+            });
+        if last_bp.is_some_and(|old_bp| eff_bp > old_bp - cfg.alert_min_improve_bp) {
+            return Ok(());
         }
-        let snapshot = json!({"best":best,"target":7000,"source":"steam-direct","steamAt":steam_at,"version":2});
-        db.execute(
-            "INSERT INTO alerts(item,at,snapshot) VALUES(?,?,?)",
-            params![id, t, snapshot.to_string()],
-        )?;
     }
+
+    let mut best = best.clone();
+    best["bid"] = direct["cny"].clone();
+    best["url"] = item["links"][plat].clone();
+    if let Some(q) = item["quotes"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|q| q["platform"] == plat))
+    {
+        best["ask"] = q["ask"].clone();
+        best["fee"] = q["fee"].clone();
+    }
+    if let Some(fn_v) = fc_net {
+        best["forecastNet"] = json!(fn_v);
+        best["forecastRatio"] = json!(crate::pricing::discount(cost.into(), fn_v.into(), 100));
+    }
+    let snapshot = json!({
+        "best": best,
+        "target": target,
+        "effectiveRatioBp": eff_bp,
+        "forecast": fc,
+        "sizing": sizing,
+        "source": "steam-direct",
+        "steamAt": steam_at,
+        "version": 3
+    });
+    db.execute(
+        "INSERT INTO alerts(item,at,snapshot) VALUES(?,?,?)",
+        params![id, t, snapshot.to_string()],
+    )?;
     Ok(())
 }
 
@@ -199,18 +295,35 @@ mod tests {
         crate::db::init(&db)?;
         db.execute("INSERT INTO items VALUES(1,'Fever Case','case')", [])?;
         db.execute("INSERT INTO channels(id,kind,mask,fp,shared,allowed,active,verified,events,quiet_start,quiet_end) VALUES('a','onebot','group','fingerprint',1,1,1,1,'[\"deal\"]',0,0)",[])?;
+        // Relax unit-price/liquidity thresholds only for this unit test fixture (cost=69 fen).
+        crate::strategy::save(
+            &db,
+            &json!({
+                "min_unit_price_fen": 0,
+                "min_sell_count": 0,
+                "min_daily_volume": 0,
+                "max_qty_for_target": 500,
+                "alert_cooldown_secs": 1800,
+                "alert_min_improve_bp": 100,
+                "alert_confirm_count": 2,
+                "use_forecast_for_alerts": false
+            }),
+        )?;
         let fx = json!({"micros":6764706});
-        for (j, n) in [70, 69, 69, 71, 69].into_iter().enumerate() {
+        // 70 (miss), 69 (1st hit, awaiting confirm), 69 (2nd hit -> ALERT #1),
+        // 69 (cooldown -> suppressed), 67 (improved by >0.10 fold -> ALERT #2)
+        for (j, n) in [70, 69, 69, 69, 67].into_iter().enumerate() {
             let t = T + j as i64 * 300;
             save(&db, &sample(n, t), 1, &fx, t)?;
             save(&db, &sample(n, t), 1, &fx, t)?;
             assert_eq!(
                 db.query_row("SELECT count(*) FROM alerts", [], |r| r.get::<_, i64>(0))?,
-                [0, 1, 1, 1, 2][j]
+                [0, 0, 1, 1, 2][j]
             );
-            if j == 1 {
+            if j == 2 {
                 crate::notify::generate(&db, t)?;
-                let job = crate::notify::claim(&mut db, t)?;
+                assert!(crate::notify::claim(&mut db, t + 299)?.is_null());
+                let job = crate::notify::claim(&mut db, t + 300)?;
                 assert!(
                     job["payload"]["text"]
                         .as_str()

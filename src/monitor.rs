@@ -135,7 +135,7 @@ pub fn reserve(db: &mut Connection, now: i64, manual: bool, src: &Source) -> Res
         return Ok(Value::Null);
     }
     ensure!(now >= allowed, "请在 {} 秒后重试", allowed - now);
-    let batch=tx.prepare("SELECT i.id,i.market_hash_name FROM tracking t JOIN items i ON i.id=t.item LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1 AND (t.due<=?1 OR ?2) ORDER BY t.due,i.id LIMIT 36")?
+    let batch=tx.prepare("SELECT i.id,i.market_hash_name FROM tracking t JOIN items i ON i.id=t.item LEFT JOIN watch w ON w.item=t.item WHERE coalesce(w.enabled,1)=1 AND (t.due<=?1 OR ?2) ORDER BY (t.mode='fast') DESC,t.due,i.id LIMIT 36")?
         .query_map(params![now,manual],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let names: Vec<_> = batch.iter().map(|(_, n)| n).collect();
     if names.is_empty() {
@@ -185,10 +185,16 @@ fn record(
         db.execute("DELETE FROM live_items WHERE item=?", [id])?;
         let mut rows = Vec::new();
         for q in samples.iter().filter(|q| q["name"] == name) {
+            let platform = q["platform"].as_str().unwrap_or("");
+            if matches!(platform, "BUFF" | "UU" | "C5" | "STEAM") {
+                let depth_at = q["at"].as_i64().unwrap_or(now);
+                let sc = q["sellCount"].as_i64();
+                let bc = q["biddingCount"].as_i64();
+                crate::strategy::save_depth(db, id, platform, depth_at, sc, bc)?;
+            }
             let Some(at) = q["at"].as_i64().filter(|a| (0..=1800).contains(&(now - a))) else {
                 continue;
             };
-            let platform = q["platform"].as_str().unwrap_or("");
             let fee = match platform {
                 "BUFF" => fees[0],
                 "UU" => fees[1],
@@ -455,13 +461,14 @@ pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
     }
     let mut stmt=db.prepare("SELECT started,result,latency,manual,fresh,priced,expected FROM poll_runs ORDER BY id DESC LIMIT 12")?;
     status["runs"]=json!(stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"result":r.get::<_,String>(1)?,"ms":r.get::<_,i64>(2)?,"manual":r.get::<_,bool>(3)?,"fresh":r.get::<_,i64>(4)?,"priced":r.get::<_,i64>(5)?,"expected":r.get::<_,i64>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
-    let mut stmt=db.prepare("SELECT market_hash_name,at,snapshot,alerts.id FROM alerts JOIN items ON item=items.id ORDER BY alerts.id DESC LIMIT 50")?;
+    let mut stmt=db.prepare("SELECT market_hash_name,a.at,a.snapshot,a.id,EXISTS(SELECT 1 FROM alert_reads r WHERE r.alert=a.id) FROM alerts a JOIN items i ON a.item=i.id ORDER BY a.id DESC LIMIT 50")?;
     let mut alerts = vec![];
     let mut rs = stmt.query([])?;
     while let Some(r) = rs.next()? {
         let snapshot: Value = serde_json::from_str(&r.get::<_, String>(2)?)?;
+        let active = snapshot["best"]["expires"].as_i64().is_some_and(|e| e >= now);
         alerts.push(
-            json!({"id":r.get::<_,i64>(3)?,"name":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"snapshot":snapshot}),
+            json!({"id":r.get::<_,i64>(3)?,"name":r.get::<_,String>(0)?,"at":r.get::<_,i64>(1)?,"read":r.get::<_,bool>(4)?,"active":active,"snapshot":snapshot}),
         );
     }
     status["alerts"] = json!(alerts);

@@ -170,6 +170,11 @@ pub fn archive(db: &mut Connection, now: i64) -> Result<bool> {
         "DELETE FROM deliveries WHERE updated<? AND state NOT IN ('等待','发送中')",
         [now - 30 * DAY],
     )?;
+    // Compact old raw poll_runs JSON while keeping latest run per tracked item intact.
+    tx.execute(
+        "UPDATE poll_runs SET samples='[]' WHERE started<? AND samples<>'[]' AND id NOT IN (SELECT last_run FROM tracking WHERE last_run IS NOT NULL)",
+        [now - 3 * DAY],
+    )?;
     tx.execute("UPDATE notify_members SET line='' WHERE line<>'' AND event IN (SELECT id FROM notify_events WHERE at<?)",[now-30*DAY])?;
     tx.execute(
         "UPDATE notify_events SET body='' WHERE at<? AND body<>''",

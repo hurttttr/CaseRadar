@@ -13,6 +13,7 @@ mod qq_webhook;
 mod review;
 mod steam_accel;
 mod steamdt;
+mod strategy;
 mod validation;
 mod web;
 use anyhow::{Result, bail, ensure};

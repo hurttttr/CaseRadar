@@ -464,6 +464,7 @@ async fn serve() -> Result<()> {
     };
     db.execute("DELETE FROM live_items", [])?;
     crate::monitor::setup(&db)?;
+    let _ = crate::strategy::setup_candidates(&db, t)?;
     if source.configured() {
         crate::review::initialize(&db, t, source.interval)?;
     }
@@ -563,6 +564,30 @@ async fn serve() -> Result<()> {
         .route("/lots/{id}/sales", post(sell))
         .route("/sales/{id}", patch(update))
         .route("/watchlist", put(settings))
+        .route("/watchlist/bulk", post(|State(app): State<App>, Json(v): Json<Value>| async move {
+            app.run(move |s| crate::strategy::bulk_enroll(&mut s.db, &v, now())).await
+        }))
+        .route(
+            "/strategy",
+            get(|State(app): State<App>| async move {
+                app.run(|s| Ok(json!(crate::strategy::load(&s.db)?))).await
+            })
+            .put(|State(app): State<App>, Json(v): Json<Value>| async move {
+                app.run(move |s| Ok(json!(crate::strategy::save(&s.db, &v)?))).await
+            }),
+        )
+        .route(
+            "/strategy/candidates",
+            get(|State(app): State<App>| async move {
+                app.run(|s| Ok(json!(crate::strategy::candidates_status(&s.db)?))).await
+            }),
+        )
+        .route(
+            "/alerts/read",
+            post(|State(app): State<App>, Json(v): Json<Value>| async move {
+                app.run(move |s| crate::strategy::mark_alerts_read(&s.db, &v, now())).await
+            }),
+        )
         .route("/settings", put(settings))
         .route(
             "/onboarding/finish",

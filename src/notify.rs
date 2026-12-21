@@ -190,16 +190,31 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
         let id: i64 = r.get(0)?;
         let snap: Value = serde_json::from_str(&r.get::<_, String>(3)?)?;
         let best = &snap["best"];
-        let priority =
-            best["cost"].as_i64().unwrap_or(0) * 100 <= 68 * best["net"].as_i64().unwrap_or(0);
+        let target = snap["target"].as_i64().unwrap_or(7000);
+        let eff_bp = snap["effectiveRatioBp"].as_i64().unwrap_or_else(|| {
+            let c = best["cost"].as_i64().unwrap_or(0);
+            let n = best["net"].as_i64().unwrap_or(1);
+            crate::strategy::ratio_bp(c, n).unwrap_or(10000)
+        });
+        let priority = eff_bp <= target.saturating_sub(200);
         let time = best["at"]
             .as_i64()
             .unwrap_or(now)
             .min(snap["steamAt"].as_i64().unwrap_or(now));
+        let fc_suffix = best["forecastRatio"]
+            .as_str()
+            .map(|r| format!("（7日预测 {r} 折）"))
+            .unwrap_or_default();
+        let qty_suffix = snap["sizing"]["qty"]
+            .as_i64()
+            .map(|q| format!(" · 凑额约 {q} 件"))
+            .unwrap_or_default();
         let body = format!(
-            "{} · {} 折 · {} · 单件估算，请手动核价",
+            "{} · {} 折{}{} · {} · 单件估算，请手动核价",
             r.get::<_, String>(2)?,
             best["ratio"].as_str().unwrap_or("—"),
+            fc_suffix,
+            qty_suffix,
             crate::pricing::local(time)
         );
         let direct = snap["source"] == "steam-direct";
@@ -216,7 +231,7 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             body
         };
         let at: i64 = r.get(1)?;
-        let existing = if priority || direct {
+        let existing = if priority {
             None
         } else {
             db.query_row("SELECT id FROM notify_events WHERE kind='deal' AND title='折扣达标' AND at<=?1 AND at>?1-300 AND NOT EXISTS(SELECT 1 FROM deliveries WHERE event=notify_events.id AND attempts>0) ORDER BY at DESC LIMIT 1",[at],|r|r.get::<_,String>(0)).optional()?
@@ -227,8 +242,8 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             &key,
             if priority { "priority" } else { "deal" },
             at,
-            if direct {
-                "低于七折"
+            if priority {
+                "优质达标"
             } else {
                 "折扣达标"
             },
@@ -239,7 +254,7 @@ pub fn generate(db: &Connection, now: i64) -> Result<()> {
             "INSERT INTO notify_members VALUES(?,?,?)",
             params![id, key, body],
         )?;
-        if !priority && !direct {
+        if !priority {
             db.execute("UPDATE deliveries SET next=(SELECT at+300 FROM notify_events WHERE id=?1) WHERE event=?1 AND attempts=0",[&key])?;
             db.execute("UPDATE notify_events SET body=(SELECT group_concat(line,char(10)) FROM notify_members WHERE event=?1) WHERE id=?1",[&key])?;
         }
@@ -330,7 +345,7 @@ fn valid(db: &Connection, kind: &str, id: Option<i64>, now: i64) -> Result<bool>
     match kind{
  "due"=>Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM lots WHERE id=? AND available<=? AND qty>COALESCE((SELECT sum(qty) FROM sales WHERE lot=lots.id AND state!='cancelled'),0))",params![id,now],|r|r.get(0))?),
  "deal"|"priority"=>{
- let direct:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM market_samples m LEFT JOIN watch w ON w.item=m.item WHERE m.item=a.item AND coalesce(w.enabled,1)=1 AND m.at=(SELECT max(at) FROM market_samples WHERE item=a.item) AND m.expires>=?2 AND m.cost*10<m.net*7 AND m.platform=json_extract(a.snapshot,'$.best.platform') AND m.cost=json_extract(a.snapshot,'$.best.cost') AND m.net=json_extract(a.snapshot,'$.best.net')) FROM alerts a WHERE a.id=?1 AND json_extract(a.snapshot,'$.source')='steam-direct'",params![id,now],|r|r.get(0)).optional()?;
+ let direct:Option<bool>=db.query_row("SELECT EXISTS(SELECT 1 FROM market_samples m LEFT JOIN watch w ON w.item=m.item WHERE m.item=a.item AND coalesce(w.enabled,1)=1 AND m.at=(SELECT max(at) FROM market_samples WHERE item=a.item) AND m.expires>=?2 AND m.cost*10000<=m.net*coalesce(json_extract(a.snapshot,'$.target'),7000) AND m.platform=json_extract(a.snapshot,'$.best.platform') AND m.cost=json_extract(a.snapshot,'$.best.cost') AND m.net=json_extract(a.snapshot,'$.best.net')) FROM alerts a WHERE a.id=?1 AND json_extract(a.snapshot,'$.source')='steam-direct'",params![id,now],|r|r.get(0)).optional()?;
  if let Some(active)=direct{return Ok(active)}
  let row:Option<(String,String,i64)>=db.query_row("SELECT a.snapshot,l.quotes_json,coalesce(w.target,7000) FROM alerts a JOIN live_items l ON l.item=a.item LEFT JOIN watch w ON w.item=a.item WHERE a.id=? AND COALESCE(w.enabled,1)",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
  let Some((snapshot,quotes,target))=row else{return Ok(false)};
