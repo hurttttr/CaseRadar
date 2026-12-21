@@ -2,6 +2,12 @@
 
 [发布指南](docs/releasing.md) · [全部版本](https://github.com/hurttttr/CaseRadar/releases)
 
+## [v0.5.1](https://github.com/hurttttr/CaseRadar/releases/tag/v0.5.1) · 2026-12-22
+
+- 修复 `live::tests::strict_crossings_links_and_trend` 单测夹具中边界值 `70/100` 计入 `<= target` 导致的断言偏差（改用 `71` 作为未达标起点）；功能与 `v0.5.0` 一致（`v0.5.0` 因该测试未通过未发布镜像）。
+
+[安装、升级与限制](docs/releases/v0.5.1.md)
+
 ## [v0.5.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.5.0) · 2026-12-22
 
 - **监控扩容与深度留存**：启动自动以 `auto` 模式（每日低频打底、按周晋升高频）补齐 24 件高流动候选（2 密封终端、2 纪念包、3 武器箱、9 胶囊、8 枪皮）；新增 `market_depth` 表持久化 SteamDT `sellCount` / `bidCount`；新增 `POST /api/watchlist/bulk` 批量导入接口；归档自动精简 3 天前的旧 `poll_runs.samples` JSON，抑制库体积增长。

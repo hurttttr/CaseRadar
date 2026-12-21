@@ -310,9 +310,9 @@ mod tests {
             }),
         )?;
         let fx = json!({"micros":6764706});
-        // 70 (miss), 69 (1st hit, awaiting confirm), 69 (2nd hit -> ALERT #1),
+        // 71 (miss), 69 (1st hit, awaiting confirm), 69 (2nd hit -> ALERT #1),
         // 69 (cooldown -> suppressed), 67 (improved by >0.10 fold -> ALERT #2)
-        for (j, n) in [70, 69, 69, 69, 67].into_iter().enumerate() {
+        for (j, n) in [71, 69, 69, 69, 67].into_iter().enumerate() {
             let t = T + j as i64 * 300;
             save(&db, &sample(n, t), 1, &fx, t)?;
             save(&db, &sample(n, t), 1, &fx, t)?;
