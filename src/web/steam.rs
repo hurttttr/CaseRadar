@@ -27,6 +27,9 @@ pub(super) struct Service {
     net: Mutex<NetClients>,
     market: Mutex<Market>,
     inventory: Semaphore,
+    hk: crate::hangknife::HangknifeClient,
+    hangknife: Mutex<crate::hangknife::HangknifeCache>,
+    checks: Mutex<HashMap<i64, (i64, Value)>>,
 }
 fn error(s: &str) -> Error {
     (StatusCode::BAD_GATEWAY, s.into())
@@ -79,10 +82,14 @@ fn build_clients(cfg: AccelConfig) -> Result<NetClients> {
 }
 impl Service {
     pub fn new(cfg: AccelConfig) -> Result<Self> {
+        let hk_enabled = env::var("HANGKNIFE_ENABLED").as_deref() != Ok("0");
         Ok(Self {
             net: Mutex::new(build_clients(cfg)?),
             market: Default::default(),
             inventory: Semaphore::new(1),
+            hk: crate::hangknife::HangknifeClient::new()?,
+            hangknife: Mutex::new(crate::hangknife::HangknifeCache::new(hk_enabled)),
+            checks: Default::default(),
         })
     }
     pub fn apply_network(&self, cfg: AccelConfig) -> Result<()> {
@@ -623,7 +630,7 @@ impl Service {
                     rusqlite::params![t, id],
                 )?;
             }
-            attach_links(&mut item, &samples);
+            attach_links(&mut item, &samples, None);
             estimate(&tx, &mut item, &bid, &market.fx, &samples, s.source.fees, t)?;
             crate::live::save(&tx, &item, run, &market.fx, t)?;
         }
@@ -642,36 +649,99 @@ impl Service {
             .unwrap_or_default();
         let cfg = crate::strategy::load(&s.db)?;
         let depths = crate::strategy::all_depths(&s.db)?;
+        let hk_cache = self.hangknife.lock().unwrap().clone();
         let mut volume =
             s.db.prepare("SELECT sold,at FROM market_volume WHERE item=? AND at>?")?;
+        let mut last_valid_stmt = s.db.prepare(
+            "SELECT at,bid,net,buff,uu,c5,platform,cost,ratio FROM market_samples
+             WHERE item=? AND bid IS NOT NULL AND net IS NOT NULL ORDER BY at DESC LIMIT 1",
+        )?;
         for item in value["items"].as_array_mut().unwrap() {
+            let item_id = item["id"].as_i64().unwrap();
+            let item_name = item["name"].as_str().unwrap_or_default().to_owned();
+            let hk_item = hk_cache.get(&item_name);
             if let Some((n, at)) = volume
-                .query_row(rusqlite::params![item["id"].as_i64(), t - 86400], |r| {
+                .query_row(rusqlite::params![item_id, t - 86400], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                 })
                 .optional()?
             {
                 item["volume"] = json!(n);
                 item["volumeAt"] = json!(at);
-            }
-            attach_links(item, samples);
-            if item["enabled"] == true
-                && item["mode"] != "local"
-                && let Some(q) = market.bids.get(&item["id"].as_i64().unwrap())
+            } else if let Some(hk) = hk_item
+                && let Some(vol) = hk.steam_volume
             {
-                estimate(&s.db, item, q, &market.fx, samples, s.source.fees, t)?;
+                item["volume"] = json!(vol);
+                item["volumeAt"] = json!(hk.steam_at.unwrap_or(hk.updated_at));
+                item["volumeSource"] = json!("hangknife");
+            }
+            if let Some(hk) = hk_item {
+                item["hangknife"] = hk.to_json();
+            }
+            if let Some(lv) = last_valid_stmt
+                .query_row([item_id], |r| {
+                    Ok(json!({
+                        "at": r.get::<_, i64>(0)?,
+                        "bid": r.get::<_, i64>(1)?,
+                        "net": r.get::<_, i64>(2)?,
+                        "buff": r.get::<_, Option<i64>>(3)?,
+                        "uu": r.get::<_, Option<i64>>(4)?,
+                        "c5": r.get::<_, Option<i64>>(5)?,
+                        "platform": r.get::<_, Option<String>>(6)?,
+                        "cost": r.get::<_, Option<i64>>(7)?,
+                        "ratio": r.get::<_, Option<String>>(8)?,
+                    }))
+                })
+                .optional()?
+            {
+                item["lastValid"] = lv;
+            }
+            attach_links(item, samples, hk_item);
+            let market_bid = market.bids.get(&item_id);
+            if item["enabled"] == true && item["mode"] != "local" {
+                if let Some(q) = market_bid {
+                    estimate(&s.db, item, q, &market.fx, samples, s.source.fees, t)?;
+                }
+                let has_live_choice = item["choices"]
+                    .as_array()
+                    .is_some_and(|cs| cs.iter().any(|c| c["expires"].as_i64().unwrap_or(0) >= t));
+                if !has_live_choice {
+                    estimate_fallback(
+                        item,
+                        market_bid,
+                        hk_item,
+                        &market.fx,
+                        samples,
+                        s.source.fees,
+                        t,
+                    );
+                }
             }
             crate::strategy::attach_item_metrics(&s.db, &cfg, &depths, item, t)?;
         }
         value["strategy"] = json!(cfg);
         value["source"] = source;
         let from_web = crate::steam_accel::has_web_config(&s.db)?;
-        value["market"] = json!({"fx":market.fx,"message":market.message,"network":self.network_summary(from_web)});
+        value["market"] = json!({
+            "fx": market.fx,
+            "message": market.message,
+            "network": self.network_summary(from_web),
+            "hangknife": hk_cache.summary(),
+        });
         Ok(value)
     }
 }
-fn attach_links(item: &mut Value, samples: &[Value]) {
+fn attach_links(
+    item: &mut Value,
+    samples: &[Value],
+    hk: Option<&crate::hangknife::HangknifeItem>,
+) {
     let mut links = json!({});
+    let item_name = item["name"].as_str().unwrap_or_default();
+    if !item_name.is_empty() {
+        links["HANGKNIFE"] = json!(crate::hangknife::item_url(item_name));
+        links["STEAM"] = json!(crate::hangknife::steam_item_url(item_name));
+    }
     for q in samples.iter().filter(|q| q["name"] == item["name"]) {
         if let (Some(p), Some(id)) = (q["platform"].as_str(), q["platformItemId"].as_str())
             && let Some(url) = crate::live::url(p, id)
@@ -679,7 +749,175 @@ fn attach_links(item: &mut Value, samples: &[Value]) {
             links[p] = json!(url)
         }
     }
+    if let Some(hk) = hk {
+        for p in ["BUFF", "UU", "C5"] {
+            if links[p].is_null()
+                && let Some(id) = hk.platform_id(p)
+                && let Some(url) = crate::live::url(p, id)
+            {
+                links[p] = json!(url);
+            }
+        }
+    }
     item["links"] = links;
+}
+
+/// Fill missing Steam buy orders and stale/missing domestic asks from hangknife.com
+/// or slightly aged Steam direct cache strictly for display (never triggers live alerts).
+#[allow(clippy::too_many_arguments)]
+fn estimate_fallback(
+    item: &mut Value,
+    market_bid: Option<&Value>,
+    hk: Option<&crate::hangknife::HangknifeItem>,
+    fx: &Value,
+    samples: &[Value],
+    fees: [Option<i64>; 3],
+    t: i64,
+) {
+    use crate::steamdt::fen;
+    let name = item["name"].as_str().unwrap_or_default().to_owned();
+    let target = item["target"].as_i64().unwrap_or(7000);
+
+    // 1. Choose best available Steam buy order (fresh direct > hangknife <= 2h > stale direct <= 1h > SteamDT bid).
+    let mut steam_choice: Option<(i64, i64, &'static str, bool, Value)> = None;
+    if let Some(q) = market_bid
+        && let Some(at) = q["at"].as_i64()
+        && (0..900).contains(&(t - at))
+        && let Some(cny) = q["bid"]
+            .as_i64()
+            .and_then(|n| convert(n, q["currency"].as_str()?, fx, t))
+    {
+        let mut d = q.clone();
+        d["cny"] = json!(cny);
+        d["net"] = json!(proceeds(cny));
+        d["source"] = json!("steam-direct");
+        steam_choice = Some((cny, at, "steam-direct", false, d));
+    }
+    if steam_choice.is_none()
+        && let Some(hk) = hk
+        && let Some((bid, at)) = hk.steam_bid_with_time()
+        && (0..=7200).contains(&(t - at))
+    {
+        let stale = t - at > 1800;
+        let d = json!({
+            "currency": "CNY",
+            "bid": bid,
+            "cny": bid,
+            "net": proceeds(bid),
+            "at": at,
+            "source": "hangknife",
+            "stale": stale,
+        });
+        steam_choice = Some((bid, at, "hangknife", stale, d));
+    }
+    if steam_choice.is_none()
+        && let Some(q) = market_bid
+        && let Some(at) = q["at"].as_i64()
+        && (900..=3600).contains(&(t - at))
+        && let Some(cny) = q["bid"]
+            .as_i64()
+            .and_then(|n| convert(n, q["currency"].as_str()?, fx, t))
+    {
+        let mut d = q.clone();
+        d["cny"] = json!(cny);
+        d["net"] = json!(proceeds(cny));
+        d["source"] = json!("steam-stale");
+        d["stale"] = json!(true);
+        steam_choice = Some((cny, at, "steam-stale", true, d));
+    }
+    if steam_choice.is_none()
+        && let Some(s) = samples.iter().find(|q| q["name"] == name && q["platform"] == "STEAM")
+        && let Some(bid) = fen(&s["bid"])
+        && let Some(at) = s["at"].as_i64()
+        && (0..=7200).contains(&(t - at))
+    {
+        let stale = t - at > 1800;
+        let d = json!({
+            "currency": "CNY",
+            "bid": bid,
+            "cny": bid,
+            "net": proceeds(bid),
+            "at": at,
+            "source": "steamdt",
+            "stale": stale,
+        });
+        steam_choice = Some((bid, at, "steamdt", stale, d));
+    }
+
+    let Some((bid, steam_at, steam_src, steam_stale, direct_val)) = steam_choice else {
+        return;
+    };
+    let Some(net) = proceeds(bid) else {
+        return;
+    };
+    if item["direct"]["net"].is_null() {
+        item["direct"] = direct_val;
+    }
+
+    // 2. Collect best domestic buy ask per platform (fresh SteamDT <= 1800s, else hangknife <= 3600s).
+    let mut choices = Vec::new();
+    let n = i128::from(net);
+    for (p, fee_opt) in ["BUFF", "UU", "C5"].into_iter().zip(fees) {
+        let Some(fee) = fee_opt else { continue };
+        let sd_ask = samples
+            .iter()
+            .find(|s| s["name"] == name && s["platform"] == p)
+            .and_then(|v| {
+                let ask = fen(&v["ask"])?;
+                let at = v["at"].as_i64()?;
+                (0..=1800).contains(&(t - at)).then_some((ask, at))
+            });
+        let hk_ask = hk.and_then(|h| {
+            let (ask, at) = h.platform_ask(p)?;
+            (0..=3600).contains(&(t - at)).then_some((ask, at))
+        });
+        let (ask, buy_at, buy_src) = match (sd_ask, hk_ask) {
+            (Some((a, at)), _) => (a, at, "steamdt"),
+            (None, Some((a, at))) => (a, at, "hangknife"),
+            (None, None) => continue,
+        };
+        let cost = i128::from(ask) + i128::from(fee);
+        let buy_stale = t - buy_at > 1800;
+        let is_ref = steam_src != "steam-direct" || buy_src == "hangknife" || steam_stale || buy_stale;
+        let expires = if is_ref {
+            buy_at.min(steam_at) + 7200
+        } else {
+            buy_at.min(steam_at) + 1800
+        };
+        choices.push(json!({
+            "platform": p,
+            "at": buy_at,
+            "ask": ask,
+            "fee": fee,
+            "cost": cost as i64,
+            "net": net,
+            "ratio": crate::pricing::discount(cost, n, 100),
+            "down5": crate::pricing::discount(cost, n, 95),
+            "down10": crate::pricing::discount(cost, n, 90),
+            "hit": cost * 10000 <= i128::from(target) * n,
+            "expires": expires,
+            "buySource": buy_src,
+            "steamSource": steam_src,
+            "reference": is_ref,
+            "stale": steam_stale || buy_stale,
+        }));
+    }
+    if choices.is_empty() {
+        return;
+    }
+    choices.sort_by_key(|c| c["cost"].as_i64());
+    item["choices"] = json!(choices);
+    item["net"] = json!(net);
+    item["ceiling"] = json!((n * i128::from(target) / 10000) as i64);
+    item["wide"] = json!(false);
+    item["reason"] = Value::Null;
+    item["source"] = json!(match (steam_src, steam_stale) {
+        ("hangknife", true) => "挂刀网参考 · 较旧",
+        ("hangknife", false) => "挂刀网补全",
+        ("steam-stale", _) => "Steam 缓存 · 较旧",
+        ("steam-direct", _) => "Steam 直查 + 挂刀网",
+        _ => "参考估算",
+    });
 }
 fn estimate(
     db: &Connection,
@@ -872,7 +1110,342 @@ pub(super) async fn watch(app: App) {
     }
 }
 fn recent_bid(q: &Value) -> bool {
-    q["at"].as_i64().is_some_and(|t| now() - t < 900)
+    q["at"].as_i64().is_some_and(|t| now() - t < 3600)
+}
+
+async fn sync_hangknife_once(app: &App) -> std::result::Result<Value, Error> {
+    if !app.steam.hangknife.lock().unwrap().enabled {
+        return Ok(app.steam.hangknife.lock().unwrap().summary());
+    }
+    let names = app
+        .execute(|s| {
+            let mut stmt = s.db.prepare(
+                "SELECT i.market_hash_name FROM items i
+                 JOIN tracking t ON t.item=i.id
+                 LEFT JOIN watch w ON w.item=i.id
+                 WHERE coalesce(w.enabled,1)=1
+                 ORDER BY i.id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await?;
+    let t = now();
+    match app.steam.hk.fetch_batch(&names, t).await {
+        Ok(rows) => {
+            let vol_updates: Vec<(String, i64, i64)> = rows
+                .iter()
+                .filter_map(|r| Some((r.name.clone(), r.steam_volume?, r.steam_at.unwrap_or(r.updated_at))))
+                .collect();
+            app.steam.hangknife.lock().unwrap().upsert(rows, t);
+            if !vol_updates.is_empty() {
+                let _ = app
+                    .execute(move |s| {
+                        for (name, vol, at) in vol_updates {
+                            if let Some(id) = s
+                                .db
+                                .query_row(
+                                    "SELECT id FROM items WHERE market_hash_name=?",
+                                    [&name],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .optional()?
+                            {
+                                let has_recent: bool = s.db.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM market_volume WHERE item=? AND at>?)",
+                                    rusqlite::params![id, t - 21600],
+                                    |r| r.get(0),
+                                )?;
+                                if !has_recent {
+                                    let _ = crate::live::snapshot(&s.db, id, at, Some(vol), None);
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+            Ok(app.steam.hangknife.lock().unwrap().summary())
+        }
+        Err(msg) => {
+            app.steam.hangknife.lock().unwrap().fail(msg, t);
+            Err((StatusCode::BAD_GATEWAY, msg.into()))
+        }
+    }
+}
+
+pub(super) async fn hangknife_sync(app: App) {
+    loop {
+        if let Err((_, msg)) = sync_hangknife_once(&app).await {
+            eprintln!("挂刀网同步失败: {msg}");
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
+}
+
+pub(super) async fn refresh_hangknife(State(app): State<App>) -> Reply {
+    let t = now();
+    {
+        let cache = app.steam.hangknife.lock().unwrap();
+        if let Some(last) = cache.last_attempt
+            && t - last < 30
+            && cache.last_ok.is_some()
+        {
+            let mut summary = cache.summary();
+            summary["cached"] = json!(true);
+            return Ok(Json(summary));
+        }
+    }
+    let summary = sync_hangknife_once(&app).await?;
+    Ok(Json(summary))
+}
+
+pub(super) async fn check_item(State(app): State<App>, Path(id): Path<i64>) -> Reply {
+    let t = now();
+    if let Some((at, cached)) = app.steam.checks.lock().unwrap().get(&id).cloned()
+        && t - at < 15
+    {
+        let mut out = cached;
+        out["cached"] = json!(true);
+        return Ok(Json(out));
+    }
+    let (name, target, fees, sd_samples) = app
+        .execute(move |s| {
+            let (name, target): (String, i64) = s
+                .db
+                .query_row(
+                    "SELECT market_hash_name, coalesce(w.target,7000) FROM items LEFT JOIN watch w ON w.item=id WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .context("商品不存在")?;
+            let samples = crate::monitor::latest(&s.db)?;
+            let item_samples: Vec<Value> = samples
+                .into_iter()
+                .filter(|q| q["name"] == name)
+                .collect();
+            Ok((name, target, s.source.fees, item_samples))
+        })
+        .await?;
+
+    // Request fresh Steam direct orderbook + hangknife item snapshot concurrently ONCE.
+    let need_fx = {
+        let m = app.steam.market.lock().unwrap();
+        m.fx["at"].as_i64().is_none_or(|at| t - at >= 900)
+    };
+    let (steam_res, hk_res, fx_res) = tokio::join!(
+        app.steam.request_bid(&name),
+        app.steam.hk.fetch_one(&name, t),
+        async {
+            if need_fx {
+                app.steam.exchange().await
+            } else {
+                None
+            }
+        }
+    );
+
+    let fx = {
+        let mut m = app.steam.market.lock().unwrap();
+        if let Some(rate) = fx_res {
+            m.fx = rate;
+        }
+        m.fx.clone()
+    };
+
+    let mut direct_err = None;
+    let mut direct_val = Value::Null;
+    match steam_res {
+        Ok(q) => {
+            let mut d = q.clone();
+            let cny = q["bid"]
+                .as_i64()
+                .and_then(|n| convert(n, q["currency"].as_str()?, &fx, t));
+            d["cny"] = json!(cny);
+            d["net"] = json!(cny.and_then(proceeds));
+            direct_val = d;
+            app.steam.market.lock().unwrap().bids.insert(id, q);
+            let service = app.steam.clone();
+            let _ = app.execute(move |s| service.record(s, Some(id))).await;
+        }
+        Err((_, msg)) => {
+            direct_err = Some(msg);
+        }
+    }
+
+    let mut hk_err = None;
+    let hk_item = match hk_res {
+        Ok(item) => {
+            if let Some(vol) = item.steam_volume {
+                let vol_at = item.steam_at.unwrap_or(item.updated_at);
+                let _ = app
+                    .execute(move |s| {
+                        let has_recent: bool = s.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM market_volume WHERE item=? AND at>?)",
+                            rusqlite::params![id, t - 21600],
+                            |r| r.get(0),
+                        )?;
+                        if !has_recent {
+                            let _ = crate::live::snapshot(&s.db, id, vol_at, Some(vol), None);
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+            app.steam.hangknife.lock().unwrap().upsert_one(item.clone());
+            Some(item)
+        }
+        Err(msg) => {
+            hk_err = Some(msg.to_owned());
+            app.steam.hangknife.lock().unwrap().get(&name).cloned()
+        }
+    };
+
+    let sd_steam = sd_samples.iter().find(|q| q["platform"] == "STEAM");
+    let sd_bid = sd_steam.and_then(|q| crate::steamdt::fen(&q["bid"]));
+    let sd_steam_at = sd_steam.and_then(|q| q["at"].as_i64());
+
+    // Pick best Steam buy order: direct > hangknife > SteamDT.
+    let (chosen_bid, chosen_steam_at, chosen_steam_src) =
+        if let Some(cny) = direct_val["cny"].as_i64() {
+            (Some(cny), direct_val["at"].as_i64(), "steam-direct")
+        } else if let Some(hk) = hk_item.as_ref()
+            && let Some((bid, at)) = hk.steam_bid_with_time()
+        {
+            (Some(bid), Some(at), "hangknife")
+        } else if let Some(bid) = sd_bid {
+            (Some(bid), sd_steam_at, "steamdt")
+        } else {
+            (None, None, "none")
+        };
+    let chosen_net = chosen_bid.and_then(proceeds);
+    let steam_stale = chosen_steam_at.is_some_and(|at| t - at > 1800);
+
+    let mut links = json!({
+        "HANGKNIFE": crate::hangknife::item_url(&name),
+        "STEAM": crate::hangknife::steam_item_url(&name),
+    });
+    let mut platforms = Vec::new();
+    let mut best_choice = Value::Null;
+    let mut best_cost = i64::MAX;
+
+    for (p, fee_opt) in ["BUFF", "UU", "C5"].into_iter().zip(fees) {
+        let sd_p = sd_samples.iter().find(|q| q["platform"] == p);
+        let sd_ask = sd_p.and_then(|q| crate::steamdt::fen(&q["ask"]));
+        let sd_at = sd_p.and_then(|q| q["at"].as_i64());
+        if let Some(pid) = sd_p.and_then(|q| q["platformItemId"].as_str())
+            && let Some(u) = crate::live::url(p, pid)
+        {
+            links[p] = json!(u);
+        }
+        let hk_pair = hk_item.as_ref().and_then(|h| h.platform_ask(p));
+        if links[p].is_null()
+            && let Some(pid) = hk_item.as_ref().and_then(|h| h.platform_id(p))
+            && let Some(u) = crate::live::url(p, pid)
+        {
+            links[p] = json!(u);
+        }
+
+        // Choose freshest valid CNY ask price for platform.
+        let (chosen_ask, chosen_at, chosen_src) = match (
+            sd_ask.zip(sd_at),
+            hk_pair,
+        ) {
+            (Some((sa, sat)), Some((ha, hat))) => {
+                if hat >= sat {
+                    (Some(ha), Some(hat), "hangknife")
+                } else {
+                    (Some(sa), Some(sat), "steamdt")
+                }
+            }
+            (None, Some((ha, hat))) => (Some(ha), Some(hat), "hangknife"),
+            (Some((sa, sat)), None) => (Some(sa), Some(sat), "steamdt"),
+            (None, None) => (None, None, "none"),
+        };
+
+        let ratio = match (chosen_ask, fee_opt, chosen_net) {
+            (Some(ask), Some(fee), Some(net)) if net > 0 => {
+                let cost = i128::from(ask) + i128::from(fee);
+                let n = i128::from(net);
+                let r = crate::pricing::discount(cost, n, 100);
+                if (cost as i64) < best_cost {
+                    best_cost = cost as i64;
+                    best_choice = json!({
+                        "platform": p,
+                        "ask": ask,
+                        "fee": fee,
+                        "cost": cost as i64,
+                        "bid": chosen_bid,
+                        "net": net,
+                        "ratio": r,
+                        "down5": crate::pricing::discount(cost, n, 95),
+                        "down10": crate::pricing::discount(cost, n, 90),
+                        "ceiling": (n * i128::from(target) / 10000) as i64,
+                        "hit": cost * 10000 <= n * i128::from(target),
+                        "buyAt": chosen_at,
+                        "buySource": chosen_src,
+                        "steamAt": chosen_steam_at,
+                        "steamSource": chosen_steam_src,
+                        "steamStale": steam_stale,
+                        "buyStale": chosen_at.is_some_and(|at| t - at > 1800),
+                        "url": links[p].clone(),
+                    });
+                }
+                Some(r)
+            }
+            _ => None,
+        };
+
+        platforms.push(json!({
+            "platform": p,
+            "steamdtAsk": sd_ask,
+            "steamdtAt": sd_at,
+            "hangknifeAsk": hk_pair.map(|(a, _)| a),
+            "hangknifeAt": hk_pair.map(|(_, at)| at),
+            "chosenAsk": chosen_ask,
+            "chosenAt": chosen_at,
+            "chosenSource": chosen_src,
+            "fee": fee_opt,
+            "ratio": ratio,
+            "url": links[p].clone(),
+        }));
+    }
+
+    let result = json!({
+        "item": id,
+        "name": name,
+        "target": target,
+        "checked": t,
+        "cached": false,
+        "best": best_choice,
+        "steam": {
+            "direct": direct_val,
+            "directError": direct_err,
+            "hangknifeBid": hk_item.as_ref().and_then(|h| h.steam_bid),
+            "hangknifeAsk": hk_item.as_ref().and_then(|h| h.steam_ask),
+            "hangknifeAt": hk_item.as_ref().and_then(|h| h.steam_at),
+            "steamdtBid": sd_bid,
+            "steamdtAt": sd_steam_at,
+            "chosenSource": chosen_steam_src,
+            "chosenBid": chosen_bid,
+            "chosenNet": chosen_net,
+            "chosenAt": chosen_steam_at,
+            "stale": steam_stale,
+        },
+        "platforms": platforms,
+        "hangknife": hk_item.as_ref().map(|h| h.to_json()),
+        "hangknifeError": hk_err,
+        "links": links,
+    });
+    {
+        let mut cache = app.steam.checks.lock().unwrap();
+        cache.retain(|_, (at, _)| t - *at < 300);
+        cache.insert(id, (t, result.clone()));
+    }
+    Ok(Json(result))
 }
 
 pub(super) async fn get_network(State(app): State<App>) -> Reply {

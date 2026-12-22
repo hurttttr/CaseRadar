@@ -381,6 +381,8 @@ function dealLine(a) {
   const qty = a.snapshot.sizing?.qty ? " · 凑额约 " + a.snapshot.sizing.qty + " 件" : "";
   const label = esc(b.platform) + " · " + esc(b.ratio) + " 折" + fc;
   const expired = a.active === false || b.expires < current();
+  const targetUrl =
+    b.url || item(a.item)?.links?.[b.platform] || hangknifeItemUrl(a.name);
   return row(
     "<b>" +
       esc(a.name) +
@@ -396,7 +398,7 @@ function dealLine(a) {
       (expired ? " · 报价已过期" : "") +
       (a.read ? " · 已读" : "") +
       "</small>",
-    (b.url ? link("去 " + esc(b.platform) + " 核价", b.url) : "") +
+    (targetUrl ? link("去 " + esc(b.platform) + " 核价", targetUrl) : "") +
       (a.read ? "" : " " + btn("已读", "readAlert", a.id, "btn-sm")),
   );
 }
@@ -502,15 +504,19 @@ function render() {
 let steamStock = null;
 function quotes() {
   const fx = data.market?.fx;
+  const hk = data.market?.hangknife;
   const active = data.items.filter(
     (i) => i.enabled && data.source.active.includes(i.name),
   );
   const count = active.filter((i) => i.direct?.cny).length;
   $("steamProgress").textContent =
-    "Steam 自动查询 · 高频约 5 分钟，低频每日 · 有效求购 " +
+    "有效 Steam 求购 " +
     count +
     " / " +
     active.length +
+    (hk?.count
+      ? " · 挂刀网辅助 " + (hk.withSteamBid ?? hk.count) + " / " + hk.count
+      : "") +
     (fx?.micros && current() - fx.at < 900
       ? " · 1 美元 ≈ " +
         (fx.micros / 1000000).toFixed(4) +
@@ -563,9 +569,15 @@ function quotes() {
           const choice = i.choices.find(
             (x) => x.platform === p && x.expires >= current(),
           );
-          const at = quote?.at ?? raw?.at;
+          const hkKey = p === "BUFF" ? "buffAsk" : p === "UU" ? "uuAsk" : "c5Ask";
+          const hkAsk = i.hangknife?.[hkKey] ?? null;
+          const hkAt = hkAsk != null ? i.hangknife?.updatedAt : null;
+          const at = choice?.at ?? quote?.at ?? raw?.at ?? hkAt;
           const ask =
-            quote?.ask ?? (raw?.ask ? Math.round(Number(raw.ask) * 100) : null);
+            choice?.ask ??
+            quote?.ask ??
+            (raw?.ask ? Math.round(Number(raw.ask) * 100) : null) ??
+            hkAsk;
           const best = b?.platform === p;
           const targetFold = i.target / 1000;
           let subHtml = "";
@@ -576,17 +588,31 @@ function quotes() {
               : ratioNum <= targetFold + 0.5
                 ? "disc-near"
                 : "disc-muted";
+            const refTag =
+              choice.buySource === "hangknife" || choice.steamSource === "hangknife"
+                ? choice.stale
+                  ? " · 挂刀网参考"
+                  : " · 挂刀网"
+                : choice.steamSource === "steam-stale"
+                  ? " · 缓存"
+                  : "";
             subHtml =
               '<span class="disc-tag ' +
               cls +
               '">' +
               (choice.hit ? "✓ " : "") +
               choice.ratio +
-              " 折</span>";
+              " 折" +
+              refTag +
+              "</span>";
           } else if (!ask) {
             subHtml = '<span class="disc-tag disc-muted">暂无报价</span>';
           } else if (!at || current() - at > 1800) {
-            subHtml = '<span class="disc-tag disc-stale">已过期</span>';
+            subHtml =
+              '<span class="disc-tag disc-stale">' +
+              (hkAsk != null ? "挂刀网 · " : "") +
+              esc(ageLabel({ at })) +
+              "</span>";
           } else if (d && Math.abs(d.at - at) > 900) {
             subHtml =
               '<span class="disc-tag disc-stale">不同步 · ' +
@@ -671,21 +697,35 @@ function quotes() {
           price("UU") +
           price("C5") +
           '<div class="steam-cell"><small>Steam 求购 / 净到</small><div class="steam-val">' +
-          (d && d.bid == null ? "暂无买单" : money(bid) + " / " + money(net)) +
+          (d && d.bid == null
+            ? "暂无买单"
+            : bid != null || net != null
+              ? money(bid) + " / " + money(net)
+              : i.lastValid?.bid != null
+                ? money(i.lastValid.bid) + " / " + money(i.lastValid.net)
+                : "— / —") +
           '</div><small class="' +
-          (d?.currency === "CNY" ? "good" : "") +
+          (d?.currency === "CNY" && !d?.stale ? "good" : d?.stale ? "warn" : "") +
           '">' +
           (d
-            ? (d.currency === "CNY"
-                ? "● 国区直查"
-                : d.cny
-                  ? "折算估值"
-                  : "无法折算") +
+            ? (d.source === "hangknife"
+                ? d.stale
+                  ? "挂刀网参考"
+                  : "● 挂刀网补全"
+                : d.source === "steam-stale"
+                  ? "Steam 缓存"
+                  : d.currency === "CNY"
+                    ? "● 国区直查"
+                    : d.cny
+                      ? "折算估值"
+                      : "无法折算") +
               " · " +
-              local(d.at).slice(11)
-            : s
-              ? esc(i.source)
-              : "等待自动更新") +
+              (d.at ? local(d.at).slice(11) : "—")
+            : i.lastValid?.at
+              ? "上次有效 · " + local(i.lastValid.at).slice(5, 16)
+              : s
+                ? esc(i.source)
+                : "等待自动更新") +
           "</small></div>" +
           btn("核价", "detail", i.id, "btn-sm") +
           "</div>"
@@ -1300,13 +1340,15 @@ function detail(i) {
   show(
     i.name,
     '<div class="actions">' +
-      link("挂刀网核价", "https://www.hangknife.com/#/") +
+      link("挂刀网直达", hangknifeItemUrl(i.name)) +
+      link("Steam 市场", steamMarketUrl(i.name)) +
       btn("复制名称", "copy", i.id) +
       btn("查看趋势", "chart") +
       Object.entries(i.links || {})
+        .filter(([p]) => ["BUFF", "UU", "C5"].includes(p))
         .map(([p, url]) => link("去 " + esc(p) + " 购买", url))
         .join(" ") +
-      "</div>" +
+      '</div><section id="autoCheckBox" class="sub-panel"><div class="empty">正在自动请求最新核价…</div></section>' +
       (i.direct?.net
         ? '<div class="kpi-grid kpi-compact">' +
           '<article class="kpi-card"><small>Steam 最高求购</small><strong>' +
@@ -1314,7 +1356,15 @@ function detail(i) {
             ? "••••"
             : esc(i.direct.currency) + " " + (i.direct.bid / 100).toFixed(2)) +
           "</strong><small>" +
-          (i.direct.currency === "CNY" ? "国区直出" : "折合 " + money(i.direct.cny)) +
+          (i.direct.source === "hangknife"
+            ? i.direct.stale
+              ? "挂刀网参考（较旧）"
+              : "挂刀网补全"
+            : i.direct.source === "steam-stale"
+              ? "Steam 缓存"
+              : i.direct.currency === "CNY"
+                ? "国区直出"
+                : "折合 " + money(i.direct.cny)) +
           "</small></article>" +
           '<article class="kpi-card"><small>预计扣费</small><strong>' +
           money(i.direct.cny - i.direct.net) +
@@ -1496,6 +1546,43 @@ document.addEventListener("click", async (e) => {
       case "fee":
         fee(i?.quotes.find((q) => q.platform === "STEAM")?.bid);
         break;
+      case "hangknifeSync":
+        b.disabled = true;
+        b.textContent = "同步中…";
+        try {
+          const hkRes = await api("sources/hangknife/sync", {});
+          await refresh();
+          if (data) {
+            if ($("modal").open && $("caption").textContent.includes("行情源")) {
+              showSource(sourceTab);
+            }
+            message(
+              hkRes.cached
+                ? "挂刀网刚同步过（30 秒内缓存）"
+                : "挂刀网同步完成：" + (hkRes.withSteamBid ?? 0) + " / " + (hkRes.count ?? 0) + " 件含 Steam 求购",
+            );
+          }
+        } catch (err) {
+          b.disabled = false;
+          b.textContent = "立即同步挂刀网";
+          throw err;
+        }
+        break;
+      case "autoCheck":
+        await autoCheck(
+          i,
+          $("caption").textContent.includes("验证")
+            ? () => showValidation()
+            : () => showSource("samples"),
+        );
+        break;
+      case "recheck":
+        if ($("autoCheckBox")) {
+          await fetchAndRenderAutoCheck($("autoCheckBox"), id, version);
+        } else {
+          await autoCheck(i);
+        }
+        break;
       case "manualQuote":
         manualQuote(
           i,
@@ -1510,19 +1597,13 @@ document.addEventListener("click", async (e) => {
       case "detail":
         detail(i);
         if (observations(i).length) {
-          if (!i.quotes.length)
-            $("body").innerHTML =
-              '<div class="actions">' +
-              link("挂刀网核价", "https://www.hangknife.com/#/") +
-              btn("复制名称", "copy", i.id) +
-              btn("查看行情源", "source") +
-              "</div>";
           $("body").insertAdjacentHTML("beforeend", observationDetails(i));
         }
         $("body").insertAdjacentHTML(
           "beforeend",
           '<section id="prices" class="sub-panel">读取走势…</section>',
         );
+        fetchAndRenderAutoCheck($("autoCheckBox"), i.id, version);
         showSeries($("prices"), i, true, version);
         break;
       case "chart":
@@ -1785,6 +1866,12 @@ function problems(qs) {
   );
 }
 function obsBadge(i, qs) {
+  if (i.direct?.source === "hangknife") {
+    return [i.direct.stale ? "挂刀网参考" : "挂刀网补全", i.direct.stale ? "pill-warn" : "pill-blue"];
+  }
+  if (i.direct?.source === "steam-stale") {
+    return ["Steam 缓存", "pill-warn"];
+  }
   if (i.direct?.net) return ["Steam 直查", "pill-good"];
   if (i.source === "SteamDT" && !i.reason) return ["已核费", "pill-good"];
   const p = problems(qs);
@@ -1832,9 +1919,10 @@ function observationDetails(i) {
     badgeCls +
     '">' +
     esc(badgeText) +
-    '</span><small>原始数值不代表人民币净到，零价按缺失处理</small></div>' +
-    btn("手工核实净到", "manualQuote", i.id, "primary btn-sm") +
-    "</div>" +
+    '</span><small>原始数值不代表人民币净到，零价按缺失处理</small></div><div class="actions">' +
+    btn("自动核价", "autoCheck", i.id, "primary btn-sm") +
+    btn("手工录入", "manualQuote", i.id, "btn-sm") +
+    "</div></div>" +
     '<div class="table-wrap"><table class="data-table"><thead><tr><th>平台</th><th>在售</th><th>求购</th><th>在售 / 求购数</th><th>源时间</th></tr></thead><tbody>' +
     rows +
     "</tbody></table></div></div>"
@@ -1859,16 +1947,31 @@ function renderSourceOverview(s, d, net) {
     '</strong><small>' +
     (d.runs ? ratePct + "% · 含手动采集" : "暂无已完成轮次") +
     "</small></article>" +
-    '<article class="kpi-card"><small>同步双侧样本</small><strong>' +
+    '<article class="kpi-card"><small>实盘双侧配对（24h）</small><strong>' +
+    (d.combinedTotal
+      ? d.combinedPaired.toLocaleString("zh-CN") +
+        " / " +
+        d.combinedTotal.toLocaleString("zh-CN")
+      : "—") +
+    "</strong><small>" +
+    (d.combinedTotal
+      ? Math.round((d.combinedPaired / d.combinedTotal) * 100) +
+        "% · 覆盖 " +
+        (d.combinedItems ?? 0) +
+        " 件（SteamDT + Steam直连）"
+      : "等待直连配对采样") +
+    "</small></article>" +
+    '<article class="kpi-card"><small>SteamDT 单源配对</small><strong>' +
     d.fresh +
     " / " +
     d.expected +
     "</strong><small>" +
-    (d.expected ? syncPct + "% · 买卖差 ≤ 15 分钟" : "等待采样") +
+    (d.expected && d.fresh === 0
+      ? "接口未返回 Steam 求购（实际算折走直连）"
+      : d.expected
+        ? syncPct + "% · 含核费 " + d.priced + " 条"
+        : "等待采样") +
     "</small></article>" +
-    '<article class="kpi-card"><small>可净算样本</small><strong>' +
-    d.priced +
-    "</strong><small>仅统计 SteamDT 原始采样</small></article>" +
     '<article class="kpi-card"><small>内存峰值</small><strong>' +
     peak +
     "</strong><small>容器运行期峰值</small></article>" +
@@ -1892,6 +1995,25 @@ function renderSourceOverview(s, d, net) {
         "</span>" +
         "</div></section>"
       : "") +
+    '<section class="sub-panel"><div class="row"><div><h3>挂刀网辅助源（hangknife.com）</h3><small>' +
+    (() => {
+      const hk = data.market?.hangknife || {};
+      if (hk.enabled === false) return "已禁用（设置环境变量 HANGKNIFE_ENABLED=1 开启）";
+      if (!hk.count) return hk.error ? "同步失败：" + esc(hk.error) : "等待首次自动同步（每 10 分钟）";
+      return (
+        "已覆盖 " +
+        hk.count +
+        " 件 · 含 Steam 求购 " +
+        (hk.withSteamBid ?? 0) +
+        " 件 · 最近同步 " +
+        local(hk.lastOk) +
+        (hk.latestSteamAt ? " · Steam 源时间 " + local(hk.latestSteamAt) : "") +
+        (hk.error ? " · 最近错误：" + esc(hk.error) : "")
+      );
+    })() +
+    "</small></div>" +
+    btn("立即同步挂刀网", "hangknifeSync", "", "btn-sm") +
+    "</div></section>" +
     '<section class="sub-panel"><div class="row"><div><h3>Steam 加速（Watt 模式）</h3><small>' +
     esc(net?.modeLabel || "Watt 模式（内置反代隧道 + TLS 分片）") +
     (net?.proxyConfigured
@@ -1988,10 +2110,16 @@ function renderSourceRuns(s) {
         '">' +
         esc(r.result) +
         "</span></td><td>" +
-        r.fresh +
+        (r.buyHit ?? "—") +
         " / " +
         r.expected +
         "</td><td>" +
+        (r.paired ?? 0) +
+        " / " +
+        r.expected +
+        "</td><td>" +
+        r.fresh +
+        " / " +
         r.priced +
         "</td><td>" +
         r.ms +
@@ -2000,8 +2128,9 @@ function renderSourceRuns(s) {
     })
     .join("");
   return (
-    '<div class="sub-panel"><div class="table-wrap"><table class="data-table">' +
-    "<thead><tr><th>时间</th><th>方式</th><th>结果</th><th>双侧同步</th><th>可净算</th><th>耗时</th></tr></thead><tbody>" +
+    '<div class="sub-panel"><small class="muted">说明：SteamDT 批量接口不提供 Steam 求购价（bid=0），故单源同步常为 0；实际折扣与提醒使用「SteamDT 卖价 + Steam 直连求购价」实时配对。</small>' +
+    '<div class="table-wrap"><table class="data-table">' +
+    "<thead><tr><th>时间</th><th>方式</th><th>结果</th><th>国内卖价</th><th>实盘配对</th><th>SteamDT单源/净算</th><th>耗时</th></tr></thead><tbody>" +
     body +
     "</tbody></table></div></div>"
   );
@@ -2299,9 +2428,9 @@ function showSource(tab = sourceTab) {
   let content = "";
   if (sourceTab === "network") {
     content = renderSourceNetwork(net);
-  } else if (!s.configured && sourceTab !== "alerts") {
+  } else if (!s.configured && sourceTab !== "alerts" && sourceTab !== "overview") {
     content =
-      '<div class="empty">尚未配置 SteamDT 密钥。点击上方「采集设置」添加密钥，或切换到「连接与加速」配置内置 DNS 直连 Steam。</div>';
+      '<div class="empty">尚未配置 SteamDT 密钥。点击上方「采集设置」添加密钥，或切换到「概览」同步挂刀网 /「连接与加速」配置直连 Steam。</div>';
   } else if (sourceTab === "overview") {
     content = renderSourceOverview(s, d, net);
   } else if (sourceTab === "samples") {

@@ -2,6 +2,15 @@
 
 [发布指南](docs/releasing.md) · [全部版本](https://github.com/hurttttr/CaseRadar/releases)
 
+## [v0.6.0](https://github.com/hurttttr/CaseRadar/releases/tag/v0.6.0) · 2026-12-22
+
+- **新增挂刀网（`hangknife.com`）辅助数据源**：新增 `src/hangknife.rs` 对接公开接口 `POST https://www.hangknife.com/api/steam/queryItemList/v2`（零配置、无需密钥、人民币计价），启动即同步一次、每 10 分钟分批刷新全部启用商品（实测 60/60 全覆盖），并支持环境变量 `HANGKNIFE_ENABLED=0` 关闭及 `POST /api/sources/hangknife/sync` 手动一键同步。
+- **补齐大批量缺失 Steam 求购与过期数据**：展示层按优先级自动回退（Steam 直连实时 → 挂刀网 `steamBuyerPrice` → Steam 直连 1 小时缓存 → SteamDT 原始求购 → 数据库最近有效 `lastValid` 只读参考），国内平台缺失或过期时同步用挂刀网补齐，均明确标注来源与真实更新时间且不触发误报；「行情源管理」与「48h 行情验证」同步展示 SteamDT + Steam 直连实盘双侧覆盖与挂刀网辅助源状态。
+- **核价改为自动请求一次**：新增 `POST /api/items/{id}/check` 并发请求一次 Steam 直连订单簿与挂刀网单品接口（15 秒单品防抖冷却、缺汇率时自动拉取），打开商品「核价」弹窗即自动发起并展示三源对照结果；「原始观察」与「48h 行情验证」主入口改为「自动核价 / 一键自动核价」，保留「手工录入」作为兜底。
+- **修复核价链接不直达商品**：将写死的挂刀网首页链接 `https://www.hangknife.com/#/` 全部替换为直达商品页 `https://www.hangknife.com/#/ItemPage?marketHashName=<name>`；始终挂载 `STEAM` 市场直达链接，并在 SteamDT 缺平台 ID 时从挂刀网补齐 `BUFF`、`UU`、`C5` 商品直达链接。
+
+[安装、升级与限制](docs/releases/v0.6.0.md)
+
 ## [v0.5.1](https://github.com/hurttttr/CaseRadar/releases/tag/v0.5.1) · 2026-12-22
 
 - 修复 `live::tests::strict_crossings_links_and_trend` 单测夹具中边界值 `70/100` 计入 `<= target` 导致的断言偏差（改用 `71` 作为未达标起点）；功能与 `v0.5.0` 一致（`v0.5.0` 因该测试未通过未发布镜像）。

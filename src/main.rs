@@ -1,6 +1,7 @@
 mod analytics;
 mod channels;
 mod db;
+mod hangknife;
 mod import;
 mod ledger;
 mod live;

@@ -103,10 +103,24 @@ pub fn report(db: &Connection, now: i64) -> Result<Value> {
      json_extract(snapshot,'$.rawSteam.at'),json_extract(snapshot,'$.synced'),buy_at,steam_at
      FROM price_checks WHERE item=? AND platform=? AND checked BETWEEN ? AND ? ORDER BY id",
     )?;
+    let mut live_stmt = db.prepare(
+        "SELECT count(*),
+                count(CASE WHEN (CASE ?2 WHEN 'BUFF' THEN buff WHEN 'UU' THEN uu WHEN 'C5' THEN c5 END) IS NOT NULL AND net IS NOT NULL THEN 1 END),
+                max(at)
+         FROM market_samples
+         WHERE item=?1 AND at BETWEEN ?3 AND ?4",
+    )?;
     for row in rows.as_array_mut().unwrap() {
         use std::collections::BTreeSet;
+        let item_id = row["item"].as_i64();
+        let plat = row["platform"].as_str().unwrap_or("");
+        let (l_total, l_paired, l_last): (i64, i64, Option<i64>) = live_stmt
+            .query_row(params![item_id, plat, from, now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        row["live"] = json!({"total": l_total, "paired": l_paired, "lastAt": l_last});
         let mut samples = stats.query(params![
-            row["item"].as_i64(),
+            item_id,
             row["platform"].as_str(),
             from,
             now
@@ -146,7 +160,12 @@ pub fn report(db: &Connection, now: i64) -> Result<Value> {
     while let Some(r) = cur.next()? {
         history.push(serde_json::from_str(&r.get::<_, String>(0)?)?);
     }
-    Ok(json!({"from":from,"now":now,"elapsed":start.map(|t|now-t),"rows":rows,"history":history}))
+    let steam_direct_items: i64 = db.query_row(
+        "SELECT count(DISTINCT item) FROM market_samples WHERE at BETWEEN ?1 AND ?2 AND cost IS NOT NULL AND net IS NOT NULL",
+        params![from, now],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"from":from,"now":now,"elapsed":start.map(|t|now-t),"steamDirectItems":steam_direct_items,"rows":rows,"history":history}))
 }
 
 #[cfg(test)]

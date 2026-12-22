@@ -489,6 +489,7 @@ async fn serve() -> Result<()> {
     };
     let volumes = tokio::spawn(steam::volumes(app.clone()));
     let market = tokio::spawn(steam::watch(app.clone()));
+    let hk_task = tokio::spawn(steam::hangknife_sync(app.clone()));
     let scheduler = {
         let state = app.clone();
         tokio::spawn(async move {
@@ -548,6 +549,8 @@ async fn serve() -> Result<()> {
         )
         .route("/sources", get(sources))
         .route("/sources/poll", post(manual_poll))
+        .route("/sources/hangknife/sync", post(steam::refresh_hangknife))
+        .route("/items/{id}/check", post(steam::check_item))
         .route("/review", get(review_report))
         .route("/coverage", get(coverage))
         .route("/signals/{id}/review", post(signal_review))
@@ -733,6 +736,8 @@ async fn serve() -> Result<()> {
     let _ = volumes.await;
     market.abort();
     let _ = market.await;
+    hk_task.abort();
+    let _ = hk_task.await;
     scheduler.abort();
     let _ = scheduler.await;
     delivery_task.abort();

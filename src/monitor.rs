@@ -443,7 +443,15 @@ pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
     status["configured"] = json!(src.configured());
     status["fees"] = json!(src.fees);
     status["interval"] = json!(src.interval);
-    let total=db.query_row("SELECT count(*),count(CASE WHEN result='采集成功' THEN 1 END),COALESCE(sum(expected),0),COALESCE(sum(fresh),0),COALESCE(sum(priced),0) FROM poll_runs WHERE started>=? AND finished IS NOT NULL",[now-86400],|r|Ok(json!({"runs":r.get::<_,i64>(0)?,"ok":r.get::<_,i64>(1)?,"expected":r.get::<_,i64>(2)?,"fresh":r.get::<_,i64>(3)?,"priced":r.get::<_,i64>(4)?})))?;
+    let mut total=db.query_row("SELECT count(*),count(CASE WHEN result='采集成功' THEN 1 END),COALESCE(sum(expected),0),COALESCE(sum(fresh),0),COALESCE(sum(priced),0) FROM poll_runs WHERE started>=? AND finished IS NOT NULL",[now-86400],|r|Ok(json!({"runs":r.get::<_,i64>(0)?,"ok":r.get::<_,i64>(1)?,"expected":r.get::<_,i64>(2)?,"fresh":r.get::<_,i64>(3)?,"priced":r.get::<_,i64>(4)?})))?;
+    let (c_total, c_paired, c_items): (i64, i64, i64) = db.query_row(
+        "SELECT count(*), count(CASE WHEN cost IS NOT NULL AND net IS NOT NULL THEN 1 END), count(DISTINCT CASE WHEN cost IS NOT NULL AND net IS NOT NULL THEN item END) FROM market_samples WHERE at>=?",
+        [now - 86400],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    total["combinedTotal"] = json!(c_total);
+    total["combinedPaired"] = json!(c_paired);
+    total["combinedItems"] = json!(c_items);
     status["day"] = total;
     status["health"]=db.query_row("SELECT max(memory),max(peak),sum(missing_bid),sum(missing_ask),sum(missing_time) FROM poll_health JOIN poll_runs ON id=run WHERE started>=? AND result='采集成功'",[now-86400],|r|Ok(json!({"memory":r.get::<_,Option<i64>>(0)?,"peak":r.get::<_,Option<i64>>(1)?,"missingBid":r.get::<_,Option<i64>>(2)?,"missingAsk":r.get::<_,Option<i64>>(3)?,"missingTime":r.get::<_,Option<i64>>(4)?})))?;
     status["active"]=json!(db.prepare("SELECT market_hash_name FROM items i JOIN tracking t ON t.item=i.id LEFT JOIN watch w ON w.item=i.id WHERE coalesce(w.enabled,1)=1 ORDER BY i.id")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?);
@@ -459,8 +467,11 @@ pub fn status(db: &Connection, src: &Source, now: i64) -> Result<Value> {
         status["last"] = json!(time);
         status["samples"] = json!(latest(db)?);
     }
-    let mut stmt=db.prepare("SELECT started,result,latency,manual,fresh,priced,expected FROM poll_runs ORDER BY id DESC LIMIT 12")?;
-    status["runs"]=json!(stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"result":r.get::<_,String>(1)?,"ms":r.get::<_,i64>(2)?,"manual":r.get::<_,bool>(3)?,"fresh":r.get::<_,i64>(4)?,"priced":r.get::<_,i64>(5)?,"expected":r.get::<_,i64>(6)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    let mut stmt=db.prepare("SELECT id,started,result,latency,manual,fresh,priced,expected,
+        (SELECT count(DISTINCT json_extract(j.value,'$.name')) FROM json_each(poll_runs.samples) j WHERE json_extract(j.value,'$.platform') IN ('BUFF','UU','C5') AND json_extract(j.value,'$.ask') IS NOT NULL),
+        (SELECT count(DISTINCT item) FROM market_samples m WHERE m.run=poll_runs.id AND m.cost IS NOT NULL AND m.net IS NOT NULL)
+        FROM poll_runs ORDER BY id DESC LIMIT 12")?;
+    status["runs"]=json!(stmt.query_map([],|r|Ok(json!({"at":r.get::<_,i64>(1)?,"result":r.get::<_,String>(2)?,"ms":r.get::<_,i64>(3)?,"manual":r.get::<_,bool>(4)?,"fresh":r.get::<_,i64>(5)?,"priced":r.get::<_,i64>(6)?,"expected":r.get::<_,i64>(7)?,"buyHit":r.get::<_,i64>(8)?,"paired":r.get::<_,i64>(9)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     let mut stmt=db.prepare("SELECT market_hash_name,a.at,a.snapshot,a.id,EXISTS(SELECT 1 FROM alert_reads r WHERE r.alert=a.id) FROM alerts a JOIN items i ON a.item=i.id ORDER BY a.id DESC LIMIT 50")?;
     let mut alerts = vec![];
     let mut rs = stmt.query([])?;
